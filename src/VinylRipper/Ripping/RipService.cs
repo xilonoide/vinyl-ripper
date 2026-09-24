@@ -33,26 +33,49 @@ public sealed record RipProgress(
 /// y con qué nombre. Reintentarla usa exactamente lo mismo, incluidos los nombres que dependen del disco
 /// entero ("Artista - Anonim A1").
 /// </summary>
+/// <param name="Source">Vídeo de Discogs o, si no hay, búsqueda en YouTube.</param>
+/// <param name="Alternatives">Búsquedas que se prueban, por orden, si <paramref name="Source"/> falla por algo
+/// que no se arregla reintentando (vídeo borrado o privado, búsqueda sin resultados…).</param>
 public sealed record RipItem(
     TrackSelection Selection,
     string ReleaseName,
     string ReleaseDirectory,
     string FileName,
     string Source,
-    string? CoverUrl);
+    IReadOnlyList<string> Alternatives,
+    string? CoverUrl)
+{
+    public IEnumerable<string> Sources => Alternatives.Prepend(Source);
+}
 
-public sealed record RipFailure(RipItem Item, string Error)
+/// <summary>Una fuente que se probó para una pista y por qué no salió.</summary>
+public sealed record RipAttempt(string Source, string Error);
+
+/// <param name="Attempts">Fuentes probadas en el último intento, por orden, con su error.</param>
+public sealed record RipFailure(RipItem Item, IReadOnlyList<RipAttempt> Attempts)
 {
     public string Release => Item.ReleaseName;
     public string Track => Item.Selection.Track.Title;
+
+    /// <summary>El motivo; si se probaron varias fuentes y fallaron de forma distinta, todos.</summary>
+    public string Error => string.Join(" · ", Attempts.Select(a => a.Error).Distinct());
 }
+
+/// <summary>
+/// Pista bajada de una fuente alternativa porque la suya falló (p. ej. el vídeo de Discogs ya no existe):
+/// conviene escucharla, porque puede ser otra versión.
+/// </summary>
+/// <param name="Source">De dónde se ha bajado al final.</param>
+/// <param name="Failed">Fuentes que fallaron antes, con su error.</param>
+public sealed record RipFallback(RipItem Item, string Source, IReadOnlyList<RipAttempt> Failed);
 
 /// <param name="Downloaded">MP3 generados, contando los que salieron bien al reintentar.</param>
 /// <param name="Failures">Pistas que siguen fallando tras el reintento; se pueden pasar a <see cref="RipService.RetryAsync"/>.</param>
 /// <param name="ReleasesWithoutCover">Discos con alguna pista descargada que se ha quedado sin portada.</param>
+/// <param name="Fallbacks">Pistas descargadas, pero de una fuente alternativa.</param>
 /// <param name="RecoveredOnRetry">Pistas que fallaron a la primera y salieron bien al reintentarlas.</param>
 public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyList<RipFailure> Failures,
-    IReadOnlyList<string> ReleasesWithoutCover, int RecoveredOnRetry = 0);
+    IReadOnlyList<string> ReleasesWithoutCover, IReadOnlyList<RipFallback> Fallbacks, int RecoveredOnRetry = 0);
 
 /// <summary>
 /// Orquesta el ripeo de un conjunto de pistas: por cada disco implicado obtiene sus vídeos de Discogs
@@ -101,11 +124,11 @@ public sealed class RipService
             await Task.Delay(_retryPause, ct);
             var retry = await DownloadAsync(first.Failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
             result = new Pass(first.Downloaded + retry.Downloaded, retry.Failures,
-                first.WithoutCover.Union(retry.WithoutCover).ToList());
+                first.WithoutCover.Union(retry.WithoutCover).ToList(), [.. first.Fallbacks, .. retry.Fallbacks]);
         }
 
         progress?.Report(new RipProgress(RipPhase.Done, items.Count, items.Count, string.Empty, [], 0));
-        return new RipResult(outputFolder, result.Downloaded, result.Failures, result.WithoutCover,
+        return new RipResult(outputFolder, result.Downloaded, result.Failures, result.WithoutCover, result.Fallbacks,
             RecoveredOnRetry: first.Failures.Count - result.Failures.Count);
     }
 
@@ -115,11 +138,15 @@ public sealed class RipService
     {
         var pass = await DownloadAsync(failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
         progress?.Report(new RipProgress(RipPhase.Done, failures.Count, failures.Count, string.Empty, [], 0));
-        return new RipResult(outputFolder, pass.Downloaded, pass.Failures, pass.WithoutCover,
+        return new RipResult(outputFolder, pass.Downloaded, pass.Failures, pass.WithoutCover, pass.Fallbacks,
             RecoveredOnRetry: pass.Downloaded);
     }
 
-    private sealed record Pass(int Downloaded, IReadOnlyList<RipFailure> Failures, IReadOnlyList<string> WithoutCover);
+    private sealed record Pass(int Downloaded, IReadOnlyList<RipFailure> Failures, IReadOnlyList<string> WithoutCover,
+        IReadOnlyList<RipFallback> Fallbacks);
+
+    /// <summary>Cómo ha ido una pista: de qué fuente salió (null si de ninguna) y qué falló por el camino.</summary>
+    private sealed record Outcome(string? Source, IReadOnlyList<RipAttempt> Failed);
 
     /// <summary>
     /// Decide, disco a disco, la fuente, la carpeta y el nombre de cada pista. Los vídeos de Discogs son la
@@ -156,7 +183,9 @@ public sealed class RipService
             {
                 var (source, video) = TrackMatcher.ResolveSource(release.Artist, ordered[i].Track, videos, usedVideos);
                 if (video is not null) usedVideos.Add(video.Uri);
-                items.Add(new RipItem(ordered[i], releaseName, Path.Combine(outputFolder, releaseName), fileNames[i], source, coverUrl));
+                var alternatives = TrackMatcher.SearchSources(release.Artist, ordered[i].Track).Where(s => s != source).ToList();
+                items.Add(new RipItem(ordered[i], releaseName, Path.Combine(outputFolder, releaseName), fileNames[i],
+                    source, alternatives, coverUrl));
             }
         }
         return items;
@@ -179,6 +208,7 @@ public sealed class RipService
         var covers = items.GroupBy(i => i.ReleaseDirectory)
             .ToDictionary(g => g.Key, g => new ReleaseCover(this, g.First(), g.Count()));
         var failures = new List<RipFailure>();
+        var fallbacks = new List<RipFallback>();
         var downloaded = 0;
         var gate = new object();
 
@@ -188,11 +218,15 @@ public sealed class RipService
             await slots.WaitAsync(ct);
             try
             {
-                var error = await DownloadOneAsync(item, covers[item.ReleaseDirectory], tracker, ct);
+                var outcome = await DownloadOneAsync(item, covers[item.ReleaseDirectory], tracker, ct);
                 lock (gate)
                 {
-                    if (error is null) downloaded++;
-                    else failures.Add(new RipFailure(item, error));
+                    if (outcome.Source is null) failures.Add(new RipFailure(item, outcome.Failed));
+                    else
+                    {
+                        downloaded++;
+                        if (outcome.Source != item.Source) fallbacks.Add(new RipFallback(item, outcome.Source, outcome.Failed));
+                    }
                 }
             }
             finally
@@ -205,12 +239,17 @@ public sealed class RipService
         // Mismo orden que la lista, aunque hayan terminado en otro.
         var order = items.Select((item, index) => (item, index)).ToDictionary(x => x.item, x => x.index);
         var sortedFailures = failures.OrderBy(f => order[f.Item]).ToList();
+        var sortedFallbacks = fallbacks.OrderBy(f => order[f.Item]).ToList();
         var withoutCover = covers.Values.Where(c => c.Missing).Select(c => c.ReleaseName).ToList();
-        return new Pass(downloaded, sortedFailures, withoutCover);
+        return new Pass(downloaded, sortedFailures, withoutCover, sortedFallbacks);
     }
 
-    /// <summary>Baja una pista e incrusta la portada. Devuelve null si ha ido bien, o el motivo del fallo.</summary>
-    private async Task<string?> DownloadOneAsync(RipItem item, ReleaseCover cover, PassTracker tracker, CancellationToken ct)
+    /// <summary>
+    /// Baja una pista e incrusta la portada. Si la fuente falla por algo que reintentando no se arregla
+    /// (el vídeo de Discogs ya no existe o es privado, la búsqueda no da nada…) prueba en el momento con
+    /// las alternativas; si es algo pasajero (YouTube limitando, la red) lo deja para el reintento.
+    /// </summary>
+    private async Task<Outcome> DownloadOneAsync(RipItem item, ReleaseCover cover, PassTracker tracker, CancellationToken ct)
     {
         tracker.Started(item);
         try
@@ -218,15 +257,23 @@ public sealed class RipService
             var coverPath = await cover.GetPathAsync(ct);
             var trackProgress = new Progress<YtDlpProgress>(p => tracker.Update(item, p.Percent));
 
-            string mp3;
-            try
+            string? mp3 = null, used = null;
+            var attempts = new List<RipAttempt>();
+            foreach (var source in item.Sources)
             {
-                mp3 = await _downloader.DownloadMp3Async(item.Source, item.ReleaseDirectory, item.FileName, trackProgress, ct);
+                try
+                {
+                    mp3 = await _downloader.DownloadMp3Async(source, item.ReleaseDirectory, item.FileName, trackProgress, ct);
+                    used = source;
+                    break;
+                }
+                catch (YtDlpException ex)
+                {
+                    attempts.Add(new RipAttempt(source, ex.Message));
+                    if (IsPassingError(ex.Message)) break;
+                }
             }
-            catch (YtDlpException ex)
-            {
-                return ex.Message;
-            }
+            if (mp3 is null) return new Outcome(null, attempts);
 
             // La portada no es imprescindible: si no se puede incrustar, el MP3 se queda tal cual.
             if (_covers is not null)
@@ -241,7 +288,7 @@ public sealed class RipService
                     }
                 }
             }
-            return null;
+            return new Outcome(used, attempts);
         }
         finally
         {
@@ -249,6 +296,20 @@ public sealed class RipService
             cover.TrackDone();
         }
     }
+
+    /// <summary>
+    /// Errores de yt-dlp que suelen arreglarse solos (YouTube limitando, la red, un fallo del servidor):
+    /// con ellos otra fuente fallaría igual, así que se deja la pista para el reintento con la misma.
+    /// El resto (vídeo no disponible, privado, borrado, búsqueda vacía…) no mejora insistiendo.
+    /// </summary>
+    internal static bool IsPassingError(string message) =>
+        PassingErrorMarkers.Any(m => message.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    private static readonly string[] PassingErrorMarkers =
+    [
+        "HTTP Error 429", "HTTP Error 403", "HTTP Error 5", "not a bot", "timed out", "urlopen error",
+        "WinError", "getaddrinfo", "Connection", "Temporary failure", "No se pudo ejecutar yt-dlp", "ffmpeg",
+    ];
 
     /// <summary>
     /// Portada de un disco durante una pasada: se baja una sola vez, la primera pista que la necesita, y

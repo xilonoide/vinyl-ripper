@@ -18,6 +18,30 @@
         <c:NullToVisibilityConverter x:Key="NullToVisInv" Invert="True" />
         <c:UrlToImageConverter x:Key="UrlToImage" />
         <c:PreviewStateConverter x:Key="PreviewState" />
+        <c:TrackMarkBrushConverter x:Key="TrackMarkBrush" FallbackBrush="#47FFD54F" FailedBrush="#4DE5534B" />
+        <c:TrackMarkTipConverter x:Key="TrackMarkTip" />
+        <c:TrackMarkPlayVisibilityConverter x:Key="TrackMarkPlayVisibility" />
+
+        <!-- En todas las listas de la ventana, las pistas de la última descarga que no fueron bien:
+             amarillo = bajada de otra fuente, rojo = sin bajar. El tooltip dice qué pasó. -->
+        <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+            <Setter Property="Background">
+                <Setter.Value>
+                    <MultiBinding Converter="{StaticResource TrackMarkBrush}">
+                        <Binding />
+                        <Binding Path="DataContext.DownloadMarks" RelativeSource="{RelativeSource AncestorType=Window}" />
+                    </MultiBinding>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="ToolTip">
+                <Setter.Value>
+                    <MultiBinding Converter="{StaticResource TrackMarkTip}">
+                        <Binding />
+                        <Binding Path="DataContext.DownloadMarks" RelativeSource="{RelativeSource AncestorType=Window}" />
+                    </MultiBinding>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <!-- Botón de escucha de cada pista: ▶ parada, spinner mientras se prepara (clic = cancelar), ■ sonando.
              El estado de la fila llega en Tag (PreviewStateConverter). El spinner va en una plantilla para
@@ -99,10 +123,17 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Escuchar. Tag = estado de ESTA fila; PreviewRowButton pinta ▶ / spinner / ■ según él. -->
+                <!-- Escuchar. Tag = estado de ESTA fila; PreviewRowButton pinta ▶ / spinner / ■ según él.
+                     Oculto (sin mover la fila) si en la última descarga fallaron todas sus fuentes: tampoco sonaría. -->
                 <Button Grid.Column="0" Style="{StaticResource PreviewRowButton}"
                         Command="{Binding DataContext.TogglePreviewCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                         CommandParameter="{Binding}">
+                    <Button.Visibility>
+                        <MultiBinding Converter="{StaticResource TrackMarkPlayVisibility}">
+                            <Binding />
+                            <Binding Path="DataContext.DownloadMarks" RelativeSource="{RelativeSource AncestorType=Window}" />
+                        </MultiBinding>
+                    </Button.Visibility>
                     <Button.Tag>
                         <MultiBinding Converter="{StaticResource PreviewState}">
                             <Binding />

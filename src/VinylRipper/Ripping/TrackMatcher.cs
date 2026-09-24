@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using VinylRipper.Discogs;
 using VinylRipper.YouTube;
 
@@ -9,7 +10,7 @@ namespace VinylRipper.Ripping;
 /// Empareja las pistas de un disco con los vídeos de YouTube que Discogs tiene asociados a la
 /// edición. Cuando no hay vídeo razonable devuelve null y el llamador recurre a una búsqueda.
 /// </summary>
-public static class TrackMatcher
+public static partial class TrackMatcher
 {
     public static Video? FindVideo(Track track, IReadOnlyList<Video> videos, ISet<string>? alreadyUsed = null)
     {
@@ -47,6 +48,23 @@ public static class TrackMatcher
     {
         var video = FindVideo(track, videos, alreadyUsed);
         return (video?.Uri ?? YtDlpDownloader.SearchUrl(BuildSearchQuery(releaseArtist, track)), video);
+    }
+
+    /// <summary>
+    /// Búsquedas en YouTube para cuando falla la fuente principal (el vídeo de Discogs ya no existe, es
+    /// privado, o la búsqueda no da resultados): la normal y, si cambia algo, otra sin lo que va entre
+    /// paréntesis o corchetes ("Dogs (Live)" → "Dogs"), que a veces es lo que impide encontrarla.
+    /// </summary>
+    public static IReadOnlyList<string> SearchSources(string releaseArtist, Track track)
+    {
+        var sources = new List<string> { YtDlpDownloader.SearchUrl(BuildSearchQuery(releaseArtist, track)) };
+        var bare = Spaces().Replace(Brackets().Replace(track.Title, " "), " ").Trim();
+        if (bare.Length > 0)
+        {
+            var relaxed = YtDlpDownloader.SearchUrl(BuildSearchQuery(releaseArtist, track with { Title = bare }));
+            if (relaxed != sources[0]) sources.Add(relaxed);
+        }
+        return sources;
     }
 
     /// <summary>Consulta para buscar la pista en YouTube cuando no hay vídeo asociado.</summary>
@@ -96,4 +114,10 @@ public static class TrackMatcher
         }
         return sb.ToString().Trim();
     }
+
+    [GeneratedRegex(@"\([^()]*\)|\[[^\[\]]*\]")]
+    private static partial Regex Brackets();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Spaces();
 }

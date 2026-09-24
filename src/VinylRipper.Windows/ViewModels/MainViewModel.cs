@@ -91,6 +91,12 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _isLoadingTracks;
     [ObservableProperty] private string _searchFilter;
 
+    /// <summary>
+    /// Pistas de la última descarga que no fueron del todo bien, por <see cref="TrackSelection.Key"/>:
+    /// en las listas salen en amarillo (bajadas de otra fuente) o en rojo (sin bajar).
+    /// </summary>
+    [ObservableProperty] private IReadOnlyDictionary<string, TrackMark> _downloadMarks = new Dictionary<string, TrackMark>();
+
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(DownloadCommand))]
     [NotifyCanExecuteChangedFor(nameof(RefreshSourcesCommand))]
@@ -594,13 +600,26 @@ public sealed partial class MainViewModel : ObservableObject
 
             // Las pistas que fallan no interrumpen: RipService las reintenta una vez al final. Si aún
             // quedan, se avisa de todas juntas y se ofrece reintentarlas tantas veces como se quiera.
+            // El reloj sólo corre mientras se descarga, no mientras el aviso espera respuesta.
+            DownloadMarks = new Dictionary<string, TrackMark>();
+            var startedAt = DateTime.Now;
+            var clock = Stopwatch.StartNew();
             var result = await rip.RipAsync(Selected.ToList(), folder, progress, cts.Token);
             var downloaded = result.Downloaded;
             var recovered = result.RecoveredOnRetry;
             var withoutCover = result.ReleasesWithoutCover.ToList();
+            var fallbacks = result.Fallbacks.ToList();
+            string? logPath = null;
             while (true)
             {
-                var summary = BuildDownloadSummary(folder, downloaded, recovered, result.Failures, withoutCover);
+                clock.Stop();
+                DownloadMarks = BuildDownloadMarks(fallbacks, result.Failures);
+                // Informe en el escritorio si algo no ha ido del todo bien; una vez creado, se mantiene al día.
+                string? logNote = null;
+                if (result.Failures.Count > 0 || fallbacks.Count > 0 || logPath is not null)
+                    logNote = WriteRipLog(new RipLogData(startedAt, clock.Elapsed, folder, downloaded, result.Failures, fallbacks), ref logPath);
+
+                var summary = BuildDownloadSummary(folder, downloaded, recovered, result.Failures, fallbacks.Count, withoutCover, logNote);
                 if (result.Failures.Count == 0)
                 {
                     ShowMessage?.Invoke("Descarga terminada", summary, MessageKind.Success);
@@ -608,10 +627,12 @@ public sealed partial class MainViewModel : ObservableObject
                 }
                 if (AskAction?.Invoke("Descarga terminada", summary, MessageKind.Warning, "Reintentar") != true) break;
 
+                clock.Start();
                 result = await rip.RetryAsync(result.Failures, folder, progress, cts.Token);
                 downloaded += result.Downloaded;
                 recovered += result.RecoveredOnRetry;
                 withoutCover = withoutCover.Union(result.ReleasesWithoutCover).ToList();
+                fallbacks.AddRange(result.Fallbacks);
             }
         }
         catch (OperationCanceledException)
@@ -639,12 +660,53 @@ public sealed partial class MainViewModel : ObservableObject
         return text;
     }
 
+    private static Dictionary<string, TrackMark> BuildDownloadMarks(IEnumerable<RipFallback> fallbacks, IEnumerable<RipFailure> failures)
+    {
+        var marks = new Dictionary<string, TrackMark>();
+        foreach (var f in fallbacks)
+            marks[f.Item.Selection.Key] = new TrackMark(TrackMarkKind.Fallback,
+                $"Descargada de otra fuente (puede ser otra versión):\n{RipLog.DescribeSource(f.Source)}\n\n" +
+                DescribeAttempts(f.Failed), f.Source);
+        foreach (var f in failures)
+            marks[f.Item.Selection.Key] = new TrackMark(TrackMarkKind.Failed,
+                "No se ha podido descargar:\n\n" + DescribeAttempts(f.Attempts));
+        return marks;
+    }
+
+    private static string DescribeAttempts(IEnumerable<RipAttempt> attempts) =>
+        string.Join("\n", attempts.Select(a => $"{RipLog.DescribeSource(a.Source)}\n→ {a.Error}"));
+
+    /// <summary>
+    /// Escribe el informe de la descarga en el escritorio (o, si no hay, en la carpeta de salida) y
+    /// devuelve la línea para el aviso. Si no se puede escribir, lo dice en vez de romper la descarga.
+    /// </summary>
+    private static string WriteRipLog(RipLogData data, ref string? path)
+    {
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        var directory = string.IsNullOrEmpty(desktop) ? data.OutputFolder : desktop;
+        try
+        {
+            path = RipLog.Write(directory, data);
+            return $"Informe guardado en:\n{path}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"No se ha podido guardar el informe en {directory}: {ex.Message}";
+        }
+    }
+
     private static string BuildDownloadSummary(string folder, int downloaded, int recovered,
-        IReadOnlyList<RipFailure> failures, IReadOnlyList<string> withoutCover)
+        IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote)
     {
         var summary = $"{Plural(downloaded, "pista descargada", "pistas descargadas")} en\n{folder}";
         if (recovered > 0)
             summary += $"\n\n{Plural(recovered, "falló a la primera y salió bien", "fallaron a la primera y salieron bien")} al reintentarlo.";
+        if (fallbacks > 0)
+            summary += $"\n\n{Plural(fallbacks, "se ha bajado de otra fuente", "se han bajado de otra fuente")} porque la suya " +
+                       "no funcionaba (p. ej. el vídeo de Discogs ya no existe). Escúchalas por si son otra versión: " +
+                       "salen en amarillo en la lista.";
+        if (logNote is not null)
+            summary += $"\n\n{logNote}";
         if (failures.Count > 0)
             summary += $"\n\n{Plural(failures.Count, "pista sigue fallando", "pistas siguen fallando")} tras reintentarlo:\n" +
                        FormatFailures(failures.Select(f => ($"{f.Release} — {f.Track}", f.Error)).ToList());
@@ -747,15 +809,24 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
-            // Los mismos vídeos de Discogs que usaría la descarga; sin ellos, búsqueda en YouTube.
-            IReadOnlyList<Video> videos = [];
-            try { videos = (await GetDetailsAsync(track.Release.ReleaseId, cts.Token)).Videos; }
-            catch (DiscogsException) { }
-
             var previews = new TrackPreviewService(
                 new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, TempDirectory: _services.Paths.TempDirectory)),
                 Path.Combine(_services.Paths.TempDirectory, "previews"));
-            var path = await previews.GetAsync(track, videos, ct: cts.Token);
+
+            string path;
+            if (DownloadMarks.TryGetValue(track.Key, out var mark) && mark.Source is { } downloadedFrom)
+            {
+                // Bajada de otra fuente en la última descarga: suena justo esa, la que hay en el MP3.
+                path = await previews.GetFromSourceAsync(track, downloadedFrom, ct: cts.Token);
+            }
+            else
+            {
+                // Los mismos vídeos de Discogs que usaría la descarga; sin ellos, búsqueda en YouTube.
+                IReadOnlyList<Video> videos = [];
+                try { videos = (await GetDetailsAsync(track.Release.ReleaseId, cts.Token)).Videos; }
+                catch (DiscogsException) { }
+                path = await previews.GetAsync(track, videos, ct: cts.Token);
+            }
 
             if (StillCurrent()) Player.Play(path);
         }

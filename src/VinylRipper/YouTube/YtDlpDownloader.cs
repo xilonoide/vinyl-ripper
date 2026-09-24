@@ -27,9 +27,12 @@ public sealed class YtDlpDownloader : IAudioDownloader
         _options = options;
     }
 
+    /// <summary>Prefijo de las búsquedas: yt-dlp baja el primer resultado.</summary>
+    public const string SearchPrefix = "ytsearch1:";
+
     /// <summary>Construye la URL de búsqueda que hace que yt-dlp descargue el primer resultado.</summary>
     public static string SearchUrl(string query) =>
-        "ytsearch1:" + string.Join(' ', query.Replace('"', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        SearchPrefix + string.Join(' ', query.Replace('"', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
     /// <summary>
     /// Descarga <paramref name="urlOrSearch"/> como MP3 en <paramref name="outputDirectory"/> con el
@@ -119,7 +122,11 @@ public sealed class YtDlpDownloader : IAudioDownloader
         if (File.Exists(expected)) return expected;
         if (destination is not null && File.Exists(destination)) return destination;
 
-        throw new YtDlpException($"yt-dlp terminó sin generar {expectedFileName}.") { ExitCode = 0, Output = output };
+        // Una búsqueda sin resultados no es un error para yt-dlp: termina bien, pero sin archivo.
+        var message = output.Contains("Downloading 0 items", StringComparison.Ordinal)
+            ? "YouTube no ha encontrado ningún vídeo con esa búsqueda."
+            : $"yt-dlp terminó sin generar {expectedFileName}.";
+        throw new YtDlpException(message) { ExitCode = 0, Output = output };
     }
 
     /// <summary>Argumentos para el MP3 final: calidad configurable y metadatos de YouTube.</summary>

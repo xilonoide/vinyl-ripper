@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using VinylRipper.Discogs;
 using VinylRipper.Ripping;
 using VinylRipper.YouTube;
@@ -25,7 +27,31 @@ public sealed class TrackPreviewService(YtDlpDownloader downloader, string previ
         var cached = PathFor(track);
         if (File.Exists(cached) && new FileInfo(cached).Length > 0) return cached;
 
+        // Como la descarga: si la fuente ya no sirve (vídeo borrado o privado, búsqueda vacía), las búsquedas alternativas.
         var (source, _) = TrackMatcher.ResolveSource(track.Release.Artist, track.Track, videos);
-        return await downloader.DownloadPreviewAsync(source, PreviewsDirectory, FileNameFor(track), progress, ct);
+        var sources = TrackMatcher.SearchSources(track.Release.Artist, track.Track).Where(s => s != source).Prepend(source).ToList();
+        for (var i = 0; ; i++)
+        {
+            try
+            {
+                return await downloader.DownloadPreviewAsync(sources[i], PreviewsDirectory, FileNameFor(track), progress, ct);
+            }
+            catch (YtDlpException ex) when (i < sources.Count - 1 && !RipService.IsPassingError(ex.Message))
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// Prepara la pista con una fuente concreta y sólo ésa (la que usó la última descarga, para que suene
+    /// lo mismo que se bajó). Tiene su propio archivo en caché, aparte del de <see cref="GetAsync"/>.
+    /// </summary>
+    public async Task<string> GetFromSourceAsync(TrackSelection track, string source,
+        IProgress<YtDlpProgress>? progress = null, CancellationToken ct = default)
+    {
+        var name = $"{FileNameFor(track)}-{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))[..10]}";
+        var cached = Path.Combine(PreviewsDirectory, name + ".m4a");
+        if (File.Exists(cached) && new FileInfo(cached).Length > 0) return cached;
+        return await downloader.DownloadPreviewAsync(source, PreviewsDirectory, name, progress, ct);
     }
 }

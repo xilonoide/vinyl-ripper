@@ -62,6 +62,15 @@ public class ResolveSourceTests
         Assert.Null(video);
         Assert.StartsWith("ytsearch1:", source);
     }
+
+    [Fact]
+    public void Alternative_searches_add_one_without_brackets_only_when_it_changes_something()
+    {
+        Assert.Equal(["ytsearch1:Pink Floyd Pigs (Three Different Ones) [Remastered]", "ytsearch1:Pink Floyd Pigs"],
+            TrackMatcher.SearchSources("Pink Floyd", new Track("B1", "Pigs (Three Different Ones) [Remastered]", null, null)));
+        Assert.Equal(["ytsearch1:Pink Floyd Dogs"], TrackMatcher.SearchSources("Pink Floyd", new Track("A2", "Dogs", null, null)));
+        Assert.Equal(["ytsearch1:Pink Floyd (Intro)"], TrackMatcher.SearchSources("Pink Floyd", new Track("A1", "(Intro)", null, null)));
+    }
 }
 
 public sealed class TrackPreviewServiceTests : IDisposable
@@ -113,6 +122,22 @@ public sealed class TrackPreviewServiceTests : IDisposable
         File.WriteAllBytes(Path.Combine(_dir, "preview-42-3.m4a"), []);
 
         await Assert.ThrowsAsync<YtDlpException>(() => Service().GetAsync(Track(), []));
+    }
+
+    [Fact]
+    public async Task A_given_source_has_its_own_cached_file()
+    {
+        // Lo escuchado antes con la fuente normal no vale para la de la descarga: puede ser otro vídeo.
+        Directory.CreateDirectory(_dir);
+        File.WriteAllBytes(Path.Combine(_dir, "preview-42-3.m4a"), [1, 2, 3]);
+        await Assert.ThrowsAsync<YtDlpException>(() => Service().GetFromSourceAsync(Track(), "ytsearch1:Pink Floyd Sheep"));
+
+        var cached = Path.Combine(_dir, "preview-42-3-" +
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("ytsearch1:Pink Floyd Sheep"u8))[..10] + ".m4a");
+        File.WriteAllBytes(cached, [1, 2, 3]);
+
+        Assert.Equal(cached, await Service().GetFromSourceAsync(Track(), "ytsearch1:Pink Floyd Sheep"));
+        await Assert.ThrowsAsync<YtDlpException>(() => Service().GetFromSourceAsync(Track(), "ytsearch1:Pink Floyd Sheep live"));
     }
 }
 

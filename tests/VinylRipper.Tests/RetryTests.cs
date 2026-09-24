@@ -92,6 +92,8 @@ public sealed class RipServiceRetryTests : IDisposable
         private int _running;
 
         public Dictionary<string, int> FailuresLeft { get; } = new();
+        /// <summary>Fuentes que fallan siempre, con el error que da yt-dlp (vídeo borrado, privado…).</summary>
+        public Dictionary<string, string> BrokenSources { get; } = new();
         public List<(string Source, string Directory, string FileName)> Calls { get; } = [];
         public int MaxConcurrent { get; private set; }
         public TimeSpan Duration { get; init; } = TimeSpan.Zero;
@@ -108,6 +110,11 @@ public sealed class RipServiceRetryTests : IDisposable
                 MaxConcurrent = Math.Max(MaxConcurrent, ++_running);
                 fail = FailuresLeft.TryGetValue(fileNameWithoutExtension, out var left) && left > 0;
                 if (fail) FailuresLeft[fileNameWithoutExtension] = left - 1;
+            }
+            if (BrokenSources.TryGetValue(urlOrSearch, out var broken))
+            {
+                lock (_gate) _running--;
+                throw new YtDlpException(broken);
             }
             try
             {
@@ -229,6 +236,81 @@ public sealed class RipServiceRetryTests : IDisposable
         Assert.Equal("Pink Floyd - Anonim A2", downloader.Calls[^1].FileName);
         Assert.Equal(Path.Combine(_dir, "Pink Floyd - Animals (1977)"), downloader.Calls[^1].Directory);
     }
+
+    private const string DogsVideo = "https://www.youtube.com/watch?v=dogs";
+
+    [Fact]
+    public async Task A_discogs_video_that_no_longer_exists_falls_back_to_a_search_right_away()
+    {
+        var downloader = new FakeDownloader();
+        downloader.BrokenSources[DogsVideo] = "ERROR: [youtube] dogs: Video unavailable";
+
+        var result = await Service(downloader).RipAsync(Tracks(("A1", "Pigs"), ("A2", "Dogs")), _dir);
+
+        Assert.Equal(2, result.Downloaded);
+        Assert.Empty(result.Failures);
+        Assert.Equal(0, result.RecoveredOnRetry);
+        Assert.Equal([DogsVideo, "ytsearch1:Pink Floyd Dogs"],
+            downloader.Calls.Where(c => c.FileName == "Pink Floyd - Dogs").Select(c => c.Source));
+        var fallback = Assert.Single(result.Fallbacks);
+        Assert.Equal("Dogs", fallback.Item.Selection.Track.Title);
+        Assert.Equal("ytsearch1:Pink Floyd Dogs", fallback.Source);
+        Assert.Equal(DogsVideo, Assert.Single(fallback.Failed).Source);
+    }
+
+    [Fact]
+    public async Task A_search_without_results_tries_again_without_the_brackets()
+    {
+        var downloader = new FakeDownloader();
+        downloader.BrokenSources["ytsearch1:Pink Floyd Pigs (Three Different Ones)"] = "YouTube no ha encontrado ningún vídeo con esa búsqueda.";
+
+        var result = await Service(downloader).RipAsync(Tracks(("B1", "Pigs (Three Different Ones)")), _dir);
+
+        Assert.Equal(1, result.Downloaded);
+        Assert.Equal("ytsearch1:Pink Floyd Pigs", Assert.Single(result.Fallbacks).Source);
+    }
+
+    [Fact]
+    public async Task A_passing_error_does_not_switch_source()
+    {
+        var downloader = new FakeDownloader();
+        downloader.BrokenSources[DogsVideo] = "ERROR: [youtube] dogs: HTTP Error 429: Too Many Requests";
+
+        var result = await Service(downloader).RipAsync(Tracks(("A2", "Dogs")), _dir);
+
+        // A la primera y en el reintento, siempre el vídeo de Discogs: una búsqueda también se toparía con el 429.
+        Assert.Equal([DogsVideo, DogsVideo], downloader.Calls.Select(c => c.Source));
+        Assert.Contains("429", Assert.Single(result.Failures).Error);
+        Assert.Empty(result.Fallbacks);
+    }
+
+    [Fact]
+    public async Task When_every_source_fails_the_failure_lists_them_all()
+    {
+        var downloader = new FakeDownloader();
+        downloader.BrokenSources[DogsVideo] = "ERROR: [youtube] dogs: Private video";
+        downloader.BrokenSources["ytsearch1:Pink Floyd Dogs"] = "YouTube no ha encontrado ningún vídeo con esa búsqueda.";
+
+        var result = await Service(downloader).RipAsync(Tracks(("A2", "Dogs")), _dir);
+
+        var failure = Assert.Single(result.Failures);
+        Assert.Equal([DogsVideo, "ytsearch1:Pink Floyd Dogs"], failure.Attempts.Select(a => a.Source));
+        Assert.Contains("Private video", failure.Error);
+        Assert.Contains("ningún vídeo", failure.Error);
+        Assert.Equal(4, downloader.Calls.Count); // las dos fuentes, a la primera y en el reintento
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] abc: Video unavailable", false)]
+    [InlineData("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video", false)]
+    [InlineData("yt-dlp terminó sin generar Pink Floyd - Dogs.mp3.", false)]
+    [InlineData("YouTube no ha encontrado ningún vídeo con esa búsqueda.", false)]
+    [InlineData("ERROR: [youtube] abc: HTTP Error 429: Too Many Requests", true)]
+    [InlineData("ERROR: [youtube] abc: Sign in to confirm you're not a bot", true)]
+    [InlineData("ERROR: HTTP Error 500: Internal Server Error", true)]
+    [InlineData("ERROR: Unable to download webpage: <urlopen error [WinError 10060] ...>", true)]
+    public void Tells_passing_errors_from_dead_sources(string message, bool passing) =>
+        Assert.Equal(passing, RipService.IsPassingError(message));
 
     [Fact]
     public async Task Downloads_three_at_a_time_and_no_more()
