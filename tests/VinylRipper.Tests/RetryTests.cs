@@ -99,6 +99,8 @@ public sealed class RipServiceRetryTests : IDisposable
         public TimeSpan Duration { get; init; } = TimeSpan.Zero;
         public string? Mp3Template { get; init; }
         public Action<string>? OnDownload { get; init; }
+        /// <summary>Sin <see cref="Mp3Template"/>, deja un "MP3" cuyo contenido es la fuente de la que salió.</summary>
+        public bool WriteSource { get; init; }
 
         public async Task<string> DownloadMp3Async(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension,
             IProgress<YtDlpProgress>? progress = null, CancellationToken ct = default)
@@ -127,6 +129,11 @@ public sealed class RipServiceRetryTests : IDisposable
                 {
                     Directory.CreateDirectory(outputDirectory);
                     File.Copy(Mp3Template, path, overwrite: true);
+                }
+                else if (WriteSource)
+                {
+                    Directory.CreateDirectory(outputDirectory);
+                    File.WriteAllText(path, urlOrSearch);
                 }
                 return path;
             }
@@ -235,6 +242,51 @@ public sealed class RipServiceRetryTests : IDisposable
         // Si se recalculase sólo con la pista fallida, se llamaría "Pink Floyd - Anonim" y pisaría a la A1.
         Assert.Equal("Pink Floyd - Anonim A2", downloader.Calls[^1].FileName);
         Assert.Equal(Path.Combine(_dir, "Pink Floyd - Animals (1977)"), downloader.Calls[^1].Directory);
+    }
+
+    private const string ManualVideo = "https://www.youtube.com/watch?v=manual";
+
+    [Fact]
+    public async Task A_manual_url_replaces_the_fallback_mp3_with_the_same_name()
+    {
+        var downloader = new FakeDownloader { WriteSource = true };
+        downloader.BrokenSources[DogsVideo] = "ERROR: [youtube] dogs: Video unavailable";
+        var service = Service(downloader);
+        var result = await service.RipAsync(Tracks(("A2", "Dogs")), _dir);
+        var item = Assert.Single(result.Fallbacks).Item;
+        var mp3 = Path.Combine(item.ReleaseDirectory, "Pink Floyd - Dogs.mp3");
+        Assert.NotEqual(ManualVideo, File.ReadAllText(mp3));
+
+        var manual = await service.RipFromSourceAsync(item, ManualVideo, _dir);
+
+        Assert.Equal(1, manual.Downloaded);
+        Assert.Empty(manual.Failures);
+        Assert.Empty(manual.Fallbacks);
+        Assert.Equal(ManualVideo, downloader.Calls[^1].Source);
+        Assert.Equal(ManualVideo, File.ReadAllText(mp3));
+        Assert.Equal(["Pink Floyd - Dogs.mp3"], Directory.GetFiles(item.ReleaseDirectory).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task A_failing_manual_url_keeps_the_previous_mp3_and_tries_nothing_else()
+    {
+        var downloader = new FakeDownloader { WriteSource = true };
+        downloader.BrokenSources[DogsVideo] = "ERROR: [youtube] dogs: Video unavailable";
+        var service = Service(downloader);
+        var item = Assert.Single((await service.RipAsync(Tracks(("A2", "Dogs")), _dir)).Fallbacks).Item;
+        var mp3 = Path.Combine(item.ReleaseDirectory, "Pink Floyd - Dogs.mp3");
+        var before = File.ReadAllText(mp3);
+        downloader.BrokenSources[ManualVideo] = "ERROR: [youtube] manual: Sign in to confirm your age";
+        var calls = downloader.Calls.Count;
+
+        var manual = await service.RipFromSourceAsync(item, ManualVideo, _dir);
+
+        Assert.Equal(0, manual.Downloaded);
+        var failure = Assert.Single(manual.Failures);
+        Assert.Same(item, failure.Item);
+        Assert.Contains("confirm your age", failure.Error);
+        Assert.Equal(calls + 1, downloader.Calls.Count);
+        Assert.Equal(before, File.ReadAllText(mp3));
     }
 
     private const string DogsVideo = "https://www.youtube.com/watch?v=dogs";

@@ -68,7 +68,37 @@ public static class RipLog
                 }
             }
         }
+
+        ManualUrls(sb, data);
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Al final, por cada pista sin descargar, los enlaces de vídeo que fallaron (no las búsquedas), listos
+    /// para copiarlos al popup de la URL manual de esa pista: allí se prueban por orden y, si alguno pide
+    /// iniciar sesión (p. ej. por la edad), se puede reintentar con la cuenta del usuario. Las bajadas de
+    /// otra fuente no salen: ya tienen su MP3.
+    /// </summary>
+    private static void ManualUrls(StringBuilder sb, RipLogData data)
+    {
+        var tracks = data.Failures
+            .Select(f => (f.Item, Urls: f.Attempts.Select(a => a.Source)
+                .Where(s => !s.StartsWith(YtDlpDownloader.SearchPrefix, StringComparison.Ordinal))
+                .Distinct().ToList()))
+            .Where(t => t.Urls.Count > 0)
+            .ToList();
+        if (tracks.Count == 0) return;
+
+        Section(sb, "ENLACES PARA «URL MANUAL»");
+        sb.AppendLine("Haz doble clic en la pista (en Seleccionados) y pega sus enlaces en el popup: se prueban");
+        sb.AppendLine("seguidos, por orden, hasta que uno funcione. Las pistas que no salen aquí sólo se buscaron");
+        sb.AppendLine("en YouTube: para ésas usa su «Buscar a mano».");
+        foreach (var (item, urls) in tracks)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"{item.ReleaseName} — {item.Selection.DisplayPosition}. {item.Selection.Track.Title}");
+            foreach (var url in urls) sb.AppendLine(url);
+        }
     }
 
     /// <summary>"42 s", "3 min 07 s", "1 h 05 min 07 s".</summary>

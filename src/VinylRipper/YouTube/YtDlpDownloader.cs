@@ -4,7 +4,14 @@ using System.Text;
 namespace VinylRipper.YouTube;
 
 /// <param name="TempDirectory">Carpeta para los intermedios de yt-dlp; null = junto al MP3 final.</param>
-public sealed record YtDlpOptions(string YtDlpPath, string? FfmpegPath, int AudioQuality = 0, string? TempDirectory = null);
+public sealed record YtDlpOptions(string YtDlpPath, string? FfmpegPath, int AudioQuality = 0, string? TempDirectory = null)
+{
+    /// <summary>
+    /// Sesión del navegador que usa yt-dlp (<c>--cookies-from-browser</c>, ver <see cref="BrowserSession.Argument"/>)
+    /// para lo que pide iniciar sesión. null = sin sesión, que es lo normal: sólo se usa si el usuario lo confirma.
+    /// </summary>
+    public string? CookiesFromBrowser { get; init; }
+}
 
 public sealed class YtDlpException : Exception
 {
@@ -152,6 +159,9 @@ public sealed class YtDlpDownloader : IAudioDownloader
     private IEnumerable<string> CommonArguments(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension)
     {
         yield return "--no-playlist";
+        // Si la URL es un álbum o una lista (Bandcamp, un set de SoundCloud…), sólo la primera: todas
+        // irían al mismo nombre de archivo.
+        yield return "--playlist-items"; yield return "1";
         yield return "--newline";
         yield return "--no-colors";
         yield return "--no-mtime";
@@ -172,11 +182,31 @@ public sealed class YtDlpDownloader : IAudioDownloader
             yield return _options.FfmpegPath;
         }
 
+        if (!string.IsNullOrWhiteSpace(_options.CookiesFromBrowser))
+        {
+            yield return "--cookies-from-browser";
+            yield return _options.CookiesFromBrowser;
+        }
+
         yield return "--";
         yield return urlOrSearch;
     }
 
-    private static string SummarizeError(string output)
+    /// <summary>
+    /// El error es de algo que pide iniciar sesión (vídeo con restricción de edad, "confirma que no eres un
+    /// bot", sólo para miembros…): con la sesión de un navegador podría salir. yt-dlp, en esos casos, sugiere
+    /// siempre usar las cookies.
+    /// </summary>
+    public static bool NeedsSignIn(string message) =>
+        SignInMarkers.Any(m => message.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    private static readonly string[] SignInMarkers =
+    [
+        "--cookies", "Sign in to confirm", "confirm your age", "age-restricted", "inappropriate for some users",
+        "login required", "requires authentication", "members-only", "members only",
+    ];
+
+    internal static string SummarizeError(string output)
     {
         var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var error = lines.LastOrDefault(l => l.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase));
@@ -185,6 +215,13 @@ public sealed class YtDlpDownloader : IAudioDownloader
             if (error.Contains("ffprobe and ffmpeg not found", StringComparison.OrdinalIgnoreCase) ||
                 error.Contains("ffmpeg not found", StringComparison.OrdinalIgnoreCase))
                 return "yt-dlp necesita ffmpeg para convertir el audio y no lo encuentra. Instálalo o indica su ruta en la configuración.";
+            if (error.Contains("cookie database", StringComparison.OrdinalIgnoreCase))
+                return $"No se pueden leer las cookies de ese navegador mientras está abierto: ciérralo y vuelve a intentarlo. ({error})";
+            if (error.Contains("DPAPI", StringComparison.OrdinalIgnoreCase) ||
+                (error.Contains("decrypt", StringComparison.OrdinalIgnoreCase) && error.Contains("cookie", StringComparison.OrdinalIgnoreCase)))
+                return $"yt-dlp no sabe descifrar las cookies de ese navegador (Chrome y Edge las cifran de una forma que no puede leer). Con Firefox suele funcionar. ({error})";
+            if (error.Contains("Unsupported URL", StringComparison.OrdinalIgnoreCase))
+                return $"yt-dlp no sabe bajar audio de esa dirección: no es una web que conozca o la página no tiene vídeo ni audio. ({error})";
             return error;
         }
         return lines.LastOrDefault() ?? "yt-dlp falló sin mensaje.";

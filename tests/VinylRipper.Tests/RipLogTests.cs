@@ -53,6 +53,35 @@ public sealed class RipLogTests : IDisposable
     }
 
     [Fact]
+    public void Ends_with_the_failed_video_links_of_each_undownloaded_track_ready_for_the_manual_url_popup()
+    {
+        var text = RipLog.Build(Data());
+
+        var manual = text[text.IndexOf("ENLACES PARA «URL MANUAL»", StringComparison.Ordinal)..];
+        var lines = manual.Split(Environment.NewLine).ToList();
+        var dogs = lines.IndexOf("Pink Floyd - Animals (1977) — A2. Dogs");
+        Assert.True(dogs > 0);
+        Assert.Equal("https://www.youtube.com/watch?v=dogs", lines[dogs + 1]);
+        Assert.Equal("", lines[dogs + 2]);
+        Assert.DoesNotContain(lines, l => l.StartsWith("ytsearch1:", StringComparison.Ordinal));
+        // Sheep se bajó de otra fuente: ya tiene su MP3, no hace falta aquí.
+        Assert.DoesNotContain("Sheep", manual);
+    }
+
+    [Fact]
+    public void Without_video_links_there_is_no_manual_url_section()
+    {
+        var onlySearches = Data() with
+        {
+            Failures = [new RipFailure(Item("A1", "Pigs", "ytsearch1:Pink Floyd Pigs"),
+                [new("ytsearch1:Pink Floyd Pigs", "YouTube no ha encontrado ningún vídeo con esa búsqueda.")])],
+            Fallbacks = [],
+        };
+
+        Assert.DoesNotContain("URL MANUAL", RipLog.Build(onlySearches));
+    }
+
+    [Fact]
     public void Writes_one_file_per_download_and_rewrites_it_after_a_retry()
     {
         var path = RipLog.Write(_dir, Data());

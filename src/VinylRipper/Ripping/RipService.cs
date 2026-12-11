@@ -142,6 +142,25 @@ public sealed class RipService
             RecoveredOnRetry: pass.Downloaded);
     }
 
+    /// <summary>
+    /// Baja una pista de la fuente que indica el usuario (una URL de YouTube, SoundCloud, Bandcamp… pegada a mano), sin
+    /// alternativas, con la misma carpeta y nombre que ya tenía. Si ya había un MP3 (bajado de otra
+    /// fuente), sólo se sustituye cuando el nuevo ha salido bien.
+    /// </summary>
+    public async Task<RipResult> RipFromSourceAsync(RipItem item, string source, string outputFolder,
+        IProgress<RipProgress>? progress = null, CancellationToken ct = default)
+    {
+        var staging = item with { Source = source, Alternatives = [], FileName = item.FileName + ".nuevo" };
+        var pass = await DownloadAsync([staging], RipPhase.Downloading, progress, ct);
+        var staged = Path.Combine(item.ReleaseDirectory, staging.FileName + ".mp3");
+        if (pass.Downloaded > 0 && File.Exists(staged))
+            File.Move(staged, Path.Combine(item.ReleaseDirectory, item.FileName + ".mp3"), overwrite: true);
+
+        progress?.Report(new RipProgress(RipPhase.Done, 1, 1, string.Empty, [], 0));
+        var failures = pass.Failures.Select(f => new RipFailure(item, f.Attempts)).ToList();
+        return new RipResult(outputFolder, pass.Downloaded, failures, pass.WithoutCover, []);
+    }
+
     private sealed record Pass(int Downloaded, IReadOnlyList<RipFailure> Failures, IReadOnlyList<string> WithoutCover,
         IReadOnlyList<RipFallback> Fallbacks);
 

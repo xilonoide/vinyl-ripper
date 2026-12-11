@@ -72,6 +72,40 @@ public class YtDlpDownloaderTests
     }
 
     [Fact]
+    public void Cookies_from_a_browser_only_when_asked()
+    {
+        var withSession = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null) { CookiesFromBrowser = "firefox" });
+        var args = withSession.BuildArguments("https://youtu.be/x", "out", "n").ToList();
+        Assert.Equal("firefox", args[args.IndexOf("--cookies-from-browser") + 1]);
+        Assert.Equal("https://youtu.be/x", args[^1]);
+
+        var preview = withSession.BuildPreviewArguments("https://youtu.be/x", "out", "n").ToList();
+        Assert.Contains("--cookies-from-browser", preview);
+
+        var withoutSession = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null));
+        Assert.DoesNotContain("--cookies-from-browser", withoutSession.BuildArguments("https://youtu.be/x", "out", "n"));
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] jZBvxsk74zQ: Sign in to confirm your age. Use --cookies-from-browser or --cookies for the authentication.", true)]
+    [InlineData("ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.", true)]
+    [InlineData("ERROR: [youtube] x: This video is age-restricted", true)]
+    [InlineData("ERROR: [youtube] x: Video unavailable", false)]
+    [InlineData("ERROR: unable to download video data: HTTP Error 403: Forbidden", false)]
+    [InlineData("YouTube no ha encontrado ningún vídeo con esa búsqueda.", false)]
+    public void Detects_errors_that_a_signed_in_session_could_fix(string error, bool expected) =>
+        Assert.Equal(expected, YtDlpDownloader.NeedsSignIn(error));
+
+    [Fact]
+    public void An_unsupported_url_gets_an_explanation()
+    {
+        var message = YtDlpDownloader.SummarizeError("[generic] x: Extracting\nERROR: Unsupported URL: https://example.com/x\n");
+
+        Assert.Contains("no sabe bajar", message);
+        Assert.Contains("Unsupported URL: https://example.com/x", message);
+    }
+
+    [Fact]
     public void SearchUrl_uses_ytsearch1_and_strips_quotes()
     {
         Assert.Equal("ytsearch1:Pink Floyd Dogs", YtDlpDownloader.SearchUrl("Pink Floyd \"Dogs\""));
