@@ -18,17 +18,19 @@ internal static class TrackMarks
         && marks.TryGetValue(track.Key, out var mark) ? mark : null;
 }
 
-/// <summary>Fondo de la fila: amarillo si se bajó de otra fuente, rojo si no se pudo bajar.</summary>
+/// <summary>Fondo de la fila: amarillo si se bajó de otra fuente, rojo si no se pudo bajar, verde si se bajó de una URL manual.</summary>
 public sealed class TrackMarkBrushConverter : IMultiValueConverter
 {
     public Brush FallbackBrush { get; set; } = Brushes.Transparent;
     public Brush FailedBrush { get; set; } = Brushes.Transparent;
+    public Brush ManualBrush { get; set; } = Brushes.Transparent;
 
     public object Convert(object[] values, Type targetType, object? parameter, CultureInfo culture) =>
         TrackMarks.Find(values)?.Kind switch
         {
             TrackMarkKind.Fallback => FallbackBrush,
             TrackMarkKind.Failed => FailedBrush,
+            TrackMarkKind.Manual => ManualBrush,
             _ => Brushes.Transparent,
         };
 
@@ -36,11 +38,23 @@ public sealed class TrackMarkBrushConverter : IMultiValueConverter
         throw new NotSupportedException();
 }
 
-/// <summary>Tooltip de la fila con lo que pasó en la descarga; null (sin tooltip) si no tiene marca.</summary>
+/// <summary>
+/// Tooltip de la fila: qué significa su color y, debajo, lo que pasó en la descarga; null (sin tooltip)
+/// si no tiene marca.
+/// </summary>
 public sealed class TrackMarkTipConverter : IMultiValueConverter
 {
     public object? Convert(object[] values, Type targetType, object? parameter, CultureInfo culture) =>
-        TrackMarks.Find(values)?.Detail;
+        TrackMarks.Find(values) is { } mark ? $"{Legend(mark.Kind)}\n\n{mark.Detail}" : null;
+
+    private static string Legend(TrackMarkKind kind) => kind switch
+    {
+        TrackMarkKind.Fallback => "Amarillo: descargada, pero de otra fuente porque la suya no funcionaba. " +
+                                  "Escúchala, por si es otra versión.",
+        TrackMarkKind.Failed => "Rojo: no se ha podido descargar de ninguna fuente, ni reintentándolo.",
+        TrackMarkKind.Manual => "Verde: descargada de la URL que pegaste a mano.",
+        _ => string.Empty,
+    };
 
     public object[] ConvertBack(object value, Type[] targetTypes, object? parameter, CultureInfo culture) =>
         throw new NotSupportedException();

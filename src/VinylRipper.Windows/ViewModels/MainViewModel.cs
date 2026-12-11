@@ -45,6 +45,12 @@ public sealed partial class MainViewModel : ObservableObject
         SelectedView = selectedView;
 
         _searchFilter = services.Settings.SearchFilter;
+        _yearFrom = services.Settings.YearFrom;
+        _yearTo = services.Settings.YearTo;
+        _yearFromText = _yearFrom?.ToString() ?? string.Empty;
+        _yearToText = _yearTo?.ToString() ?? string.Empty;
+        _selectedReleaseOrder = ReleaseOrders.FirstOrDefault(o => o.Value == services.Settings.ReleaseOrder) ?? ReleaseOrders[0];
+        ApplyReleaseOrder();
         _lastOutputFolder = services.Settings.LastOutputFolder;
         _hasToken = services.DiscogsToken is not null;
 
@@ -70,9 +76,18 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Aviso con un botón de acción (título, mensaje, tipo, texto del botón); true si se pulsa.</summary>
     public Func<string, string, MessageKind, string, bool>? AskAction { get; set; }
 
+    /// <summary>Abre el popup de la URL manual (nombre de la pista, descarga que lanza al aceptar).</summary>
+    public Action<string, ManualUrlDownload>? AskManualUrl { get; set; }
+
+    /// <summary>
+    /// Abre el popup para añadir un sello o una lista (título, explicación y la comprobación, que devuelve
+    /// null si se ha añadido o el error que mostrar).
+    /// </summary>
+    public Action<string, string, Func<string, CancellationToken, Task<string?>>>? AskSourceUrl { get; set; }
+
     // ------------------------------------------------------------------ estado
 
-    /// <summary>Nivel 1: árbol Colección/carpetas, Deseados, Inventario, Listas.</summary>
+    /// <summary>Nivel 1: árbol Colección/carpetas, Deseados, Inventario, Listas, Sellos.</summary>
     public ObservableCollection<SourceNode> Sources { get; } = [];
 
     /// <summary>Nivel 2: discos de la fuente elegida.</summary>
@@ -91,20 +106,35 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _isLoadingTracks;
     [ObservableProperty] private string _searchFilter;
 
+    /// <summary>Texto de los campos «Desde» y «Hasta»; cuentan cuando están vacíos o tienen un año de 4 cifras.</summary>
+    [ObservableProperty] private string _yearFromText;
+    [ObservableProperty] private string _yearToText;
+    private int? _yearFrom;
+    private int? _yearTo;
+
     /// <summary>
     /// Pistas de la última descarga que no fueron del todo bien, por <see cref="TrackSelection.Key"/>:
-    /// en las listas salen en amarillo (bajadas de otra fuente) o en rojo (sin bajar).
+    /// en las listas salen en amarillo (bajadas de otra fuente) o en rojo (sin bajar); en verde, las que
+    /// se han bajado luego de una URL manual.
     /// </summary>
     [ObservableProperty] private IReadOnlyDictionary<string, TrackMark> _downloadMarks = new Dictionary<string, TrackMark>();
+
+    /// <summary>Lo decidido en la última descarga (carpeta, nombre…) para cada pista marcada: con la URL manual se reutiliza.</summary>
+    private Dictionary<string, RipItem> _markedItems = new();
+    private string? _markedFolder;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(DownloadCommand))]
     [NotifyCanExecuteChangedFor(nameof(RefreshSourcesCommand))]
     [NotifyCanExecuteChangedFor(nameof(OpenSettingsCommand))]
     [NotifyCanExecuteChangedFor(nameof(AddReleasesCommand))]
+    [NotifyCanExecuteChangedFor(nameof(AddSideACommand))]
     [NotifyCanExecuteChangedFor(nameof(AddTracksCommand))]
     [NotifyCanExecuteChangedFor(nameof(RemoveFromSelectedCommand))]
     [NotifyCanExecuteChangedFor(nameof(ClearSelectedCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DownloadFromManualUrlCommand))]
+    [NotifyCanExecuteChangedFor(nameof(AddSourceCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RemoveSourceCommand))]
     private bool _isBusy;
 
     [ObservableProperty] private bool _isDownloading;
@@ -173,14 +203,75 @@ public sealed partial class MainViewModel : ObservableObject
         UpdateStatus();
     }
 
+    partial void OnYearFromTextChanged(string value) => ApplyYear(value, isFrom: true);
+
+    partial void OnYearToTextChanged(string value) => ApplyYear(value, isFrom: false);
+
+    /// <summary>
+    /// Aplica un campo de año: vacío quita el límite, y un año de 4 cifras lo pone. Mientras se escribe
+    /// (1, 2 o 3 cifras) se deja el filtro como estaba, para que la lista no se vacíe a cada tecla.
+    /// </summary>
+    private void ApplyYear(string text, bool isFrom)
+    {
+        var trimmed = text.Trim();
+        int? year;
+        if (trimmed.Length == 0) year = null;
+        else if (trimmed.Length == 4 && int.TryParse(trimmed, out var y)) year = y;
+        else return;
+
+        if (isFrom)
+        {
+            if (_yearFrom == year) return;
+            _yearFrom = _services.Settings.YearFrom = year;
+        }
+        else
+        {
+            if (_yearTo == year) return;
+            _yearTo = _services.Settings.YearTo = year;
+        }
+        _services.Save();
+        ReleasesView.Refresh();
+        UpdateStatus();
+    }
+
+    /// <summary>Las formas de ordenar la lista de discos, como salen en el desplegable.</summary>
+    public IReadOnlyList<ReleaseOrderOption> ReleaseOrders { get; } =
+    [
+        new(ReleaseOrder.Original, "Como en Discogs"),
+        new(ReleaseOrder.YearNewestFirst, "Año: más reciente primero"),
+        new(ReleaseOrder.YearOldestFirst, "Año: más antiguo primero"),
+        new(ReleaseOrder.NameAscending, "Nombre: A → Z"),
+        new(ReleaseOrder.NameDescending, "Nombre: Z → A"),
+    ];
+
+    [ObservableProperty] private ReleaseOrderOption _selectedReleaseOrder;
+
+    partial void OnSelectedReleaseOrderChanged(ReleaseOrderOption value)
+    {
+        _services.Settings.ReleaseOrder = value.Value;
+        _services.Save();
+        ApplyReleaseOrder();
+    }
+
+    private bool SortsByYear => SelectedReleaseOrder.Value is ReleaseOrder.YearNewestFirst or ReleaseOrder.YearOldestFirst;
+
+    /// <summary>Ordena la vista (no la colección: así "Como en Discogs" vuelve al orden de origen).</summary>
+    private void ApplyReleaseOrder()
+    {
+        if (ReleasesView is not ListCollectionView view) return;
+        view.CustomSort = SelectedReleaseOrder.Value == ReleaseOrder.Original
+            ? null
+            : new ReleaseOrderComparer(SelectedReleaseOrder.Value, YearOf);
+    }
+
     private bool FilterRelease(object o)
     {
-        if (string.IsNullOrWhiteSpace(SearchFilter)) return true;
         if (o is not ReleaseSummary r) return false;
+        if (!YearFilter.Matches(YearOf(r), _yearFrom, _yearTo)) return false;
+        if (string.IsNullOrWhiteSpace(SearchFilter)) return true;
         var f = SearchFilter.Trim();
         return r.Artist.Contains(f, StringComparison.CurrentCultureIgnoreCase)
             || r.Title.Contains(f, StringComparison.CurrentCultureIgnoreCase)
-            || (r.Year?.ToString().Contains(f, StringComparison.Ordinal) ?? false)
             || (r.Format?.Contains(f, StringComparison.CurrentCultureIgnoreCase) ?? false);
     }
 
@@ -202,15 +293,29 @@ public sealed partial class MainViewModel : ObservableObject
             StatusText = "Configura tu token de Discogs en ⚙ para empezar.";
             return;
         }
-        await RefreshSourcesAsync();
+        await LoadSourcesAsync();
     }
 
     // ------------------------------------------------------------------ nivel 1: fuentes
 
     private bool CanRefreshSources() => !IsBusy && HasToken;
 
+    /// <summary>
+    /// Botón de recargar: el árbol y la fuente abierta se vuelven a pedir a Discogs, también los discos de
+    /// sus sellos y artistas aunque estén en la caché.
+    /// </summary>
     [RelayCommand(CanExecute = nameof(CanRefreshSources))]
     private async Task RefreshSourcesAsync()
+    {
+        _refreshDiscographies = true;
+        try { await LoadSourcesAsync(); }
+        finally { _refreshDiscographies = false; }
+    }
+
+    /// <summary>Lo pide el botón de recargar y lo consume la siguiente carga de discos.</summary>
+    private bool _refreshDiscographies;
+
+    private async Task LoadSourcesAsync()
     {
         var token = _services.DiscogsToken;
         if (token is null) { HasToken = false; return; }
@@ -225,7 +330,8 @@ public sealed partial class MainViewModel : ObservableObject
 
             _restoringState = true;
             Sources.Clear();
-            foreach (var node in BuildTree(lists)) Sources.Add(node);
+            foreach (var node in BuildTree(lists, _services.Lists, _services.Labels)) Sources.Add(node);
+            RefreshMissingYears();
 
             var leaves = Sources.SelectMany(n => n.Flatten()).Where(n => n.IsLeaf).ToList();
             var wanted = leaves.FirstOrDefault(n => n.List!.Key == wantedKey) ?? leaves.FirstOrDefault();
@@ -250,11 +356,19 @@ public sealed partial class MainViewModel : ObservableObject
         finally
         {
             _restoringState = false;
-            IsBusy = false; BusyText = null;
+            // Si al elegir la fuente ha empezado a cargar sus discos, el aviso de "Cargando…" es suyo.
+            if (!_loadingReleases) { IsBusy = false; BusyText = null; }
         }
     }
 
-    private static IEnumerable<SourceNode> BuildTree(IReadOnlyList<DiscogsListDescriptor> lists)
+    /// <summary>Hay discos cargándose: su aviso de progreso no lo debe quitar otra carga que acabe antes.</summary>
+    private bool _loadingReleases;
+
+    /// <summary>De qué fuente son los discos que se ven (o se están cargando) en «Discos».</summary>
+    private string? _shownListKey;
+
+    private static IEnumerable<SourceNode> BuildTree(IReadOnlyList<DiscogsListDescriptor> lists,
+        IReadOnlyList<SavedSource> addedLists, IReadOnlyList<SavedSource> addedLabels)
     {
         var collection = new SourceNode("Colección", "📚") { IsExpanded = true };
         foreach (var l in lists.Where(l => l.Kind == DiscogsListKind.CollectionFolder))
@@ -267,12 +381,150 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var l in lists.Where(l => l.Kind == DiscogsListKind.Inventory))
             yield return new SourceNode(l.Name, "🏷", l);
 
+        // Listas: las del usuario y, detrás, las públicas que ha añadido por URL (si una es suya, sale sólo una vez).
+        var listsGroup = new SourceNode("Listas", "📝") { IsExpanded = true, AddKind = DiscogsListKind.UserList };
         var userLists = lists.Where(l => l.Kind == DiscogsListKind.UserList).ToList();
-        if (userLists.Count > 0)
+        foreach (var l in userLists) listsGroup.Children.Add(new SourceNode(l.Name, "📄", l));
+        foreach (var saved in addedLists.Where(s => userLists.All(l => l.Id != s.Id)))
+            listsGroup.Children.Add(AddedNode(DiscogsListKind.UserList, saved));
+        yield return listsGroup;
+
+        var labelsGroup = new SourceNode("Sellos", "💿") { IsExpanded = true, AddKind = DiscogsListKind.Label };
+        foreach (var saved in addedLabels) labelsGroup.Children.Add(AddedNode(DiscogsListKind.Label, saved));
+        yield return labelsGroup;
+    }
+
+    private static SourceNode AddedNode(DiscogsListKind kind, SavedSource saved) =>
+        new(saved.Name, kind == DiscogsListKind.Label ? "🏢" : "📄", new DiscogsListDescriptor(kind, saved.Id, saved.Name, saved.Count))
         {
-            var group = new SourceNode("Listas", "📝") { IsExpanded = true };
-            foreach (var l in userLists) group.Children.Add(new SourceNode(l.Name, "📄", l));
-            yield return group;
+            IsRemovable = true,
+        };
+
+    /// <summary>Lo añadido a mano de ese tipo: sellos (labels.json) o listas (lists.json).</summary>
+    private List<SavedSource> SavedSources(DiscogsListKind kind) =>
+        kind == DiscogsListKind.Label ? _services.Labels : _services.Lists;
+
+    private void SaveSources(DiscogsListKind kind)
+    {
+        if (kind == DiscogsListKind.Label) _services.SaveLabels();
+        else _services.SaveLists();
+    }
+
+    private bool CanEditSources(SourceNode? node) => !IsBusy && HasToken && node is not null;
+
+    /// <summary>Pide la URL de un sello o una lista, lo añade a su grupo (ordenado por nombre) y lo abre.</summary>
+    [RelayCommand(CanExecute = nameof(CanEditSources))]
+    private void AddSource(SourceNode? group)
+    {
+        if (group?.AddKind is not { } kind) return;
+        var isLabel = kind == DiscogsListKind.Label;
+        var title = isLabel ? "Añadir sello" : "Añadir lista";
+        var hint = isLabel
+            ? "Pega la URL del sello en Discogs, p. ej. https://www.discogs.com/es/label/2971-Time-Unlimited. Se cargarán todos sus discos para que puedas añadirlos."
+            : "Pega la URL de la lista en Discogs, p. ej. https://www.discogs.com/es/lists/Favourite-Hard-Trance-Labels-Artists/23026. Se cargarán sus discos y, si tiene sellos o artistas, también todos los discos de cada uno.";
+
+        AskSourceUrl?.Invoke(title, hint, async (text, ct) =>
+        {
+            var ok = isLabel ? DiscogsUrl.TryParseLabelId(text, out var id) : DiscogsUrl.TryParseListId(text, out id);
+            if (!ok)
+                return isLabel
+                    ? "Eso no parece la URL de un sello de Discogs (debe contener /label/ y su número)."
+                    : "Eso no parece la URL de una lista de Discogs (debe contener /lists/ y su número).";
+
+            var existing = group.Children.FirstOrDefault(n => n.List!.Kind == kind && n.List.Id == id);
+            if (existing is null)
+            {
+                var token = _services.DiscogsToken;
+                if (token is null) return "Falta el token de Discogs.";
+
+                DiscogsListDescriptor descriptor;
+                try
+                {
+                    var client = new DiscogsClient(_http, token);
+                    descriptor = isLabel ? await client.GetLabelAsync(id, ct) : await client.GetListAsync(id, ct);
+                }
+                catch (DiscogsException ex) when (ex.StatusCode == 404)
+                {
+                    return isLabel ? "No existe ningún sello con ese número en Discogs." : "No existe esa lista en Discogs, o es privada.";
+                }
+                catch (DiscogsException ex)
+                {
+                    return ex.Message;
+                }
+
+                var saved = new SavedSource { Id = descriptor.Id, Name = descriptor.Name, Count = descriptor.Count };
+                SavedSources(kind).Add(saved);
+                SaveSources(kind);
+
+                existing = AddedNode(kind, saved);
+                if (!isLabel) _askYearsForKey = descriptor.Key; // al cargarla, se ofrece buscar los años que falten
+                var at = 0;
+                while (at < group.Children.Count
+                       && (!group.Children[at].IsRemovable
+                           || string.Compare(group.Children[at].Name, existing.Name, StringComparison.CurrentCultureIgnoreCase) <= 0))
+                    at++;
+                group.Children.Insert(at, existing);
+            }
+
+            group.IsExpanded = true;
+            existing.IsSelected = true;
+            SelectedSource = existing;
+            return null;
+        });
+    }
+
+    /// <summary>
+    /// Quita del árbol un sello o una lista añadidos a mano (tras confirmarlo) y borra lo guardado de ellos:
+    /// su entrada en labels.json o lists.json, sus discografías y el detalle de sus discos. Lo que comparte
+    /// con otra fuente del árbol, o con una pista de Seleccionados, se conserva.
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanEditSources))]
+    private async Task RemoveSourceAsync(SourceNode? node)
+    {
+        if (node is not { IsRemovable: true, List: { } list }) return;
+        var what = list.Kind == DiscogsListKind.Label ? "el sello" : "la lista";
+        if (AskAction?.Invoke("Quitar", $"¿Quitar {what} «{node.Name}» de la lista de fuentes?\n\nPodrás volver a añadirlo con su URL.",
+                MessageKind.Warning, "Quitar") != true)
+            return;
+
+        StopFindingYears(node);
+        SavedSources(list.Kind).RemoveAll(s => s.Id == list.Id);
+        SaveSources(list.Kind);
+
+        // Antes de tocar el árbol: al quitar el nodo, el árbol selecciona otro y ya no se sabría cuál se veía.
+        var wasShown = _shownListKey == list.Key || ReferenceEquals(SelectedSource, node);
+
+        var parent = Sources.SelectMany(n => n.Flatten()).FirstOrDefault(n => n.Children.Contains(node));
+        parent?.Children.Remove(node);
+
+        if (wasShown)
+        {
+            // Los discos que se veían eran de lo quitado: la lista se vacía (y su carga, si seguía, se para).
+            _loadCts?.Cancel();
+            _shownListKey = null;
+            if (ReferenceEquals(SelectedSource, node)) SelectedSource = null;
+            Releases.Clear();
+            FoundYears = new Dictionary<long, int>();
+            FocusedRelease = null;
+            UpdateStatus();
+        }
+
+        var leaves = Sources.SelectMany(n => n.Flatten()).Where(n => n.IsLeaf).Select(n => n.List!).ToList();
+        var otherLabels = leaves.Where(l => l.Kind == DiscogsListKind.Label).Select(l => l.Id).ToList();
+        var otherLists = leaves.Where(l => l.Kind == DiscogsListKind.UserList).Select(l => l.Id).ToList();
+        var selected = Selected.Select(s => s.Release.ReleaseId).ToHashSet();
+        try
+        {
+            // Pueden ser miles de archivos: fuera del hilo de la interfaz.
+            await Task.Run(() =>
+            {
+                var orphans = _services.SourceCache.Forget(list.Kind, list.Id, otherLabels, otherLists);
+                _services.Releases.Remove(orphans.Where(id => !selected.Contains(id)));
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Lo que no se haya podido borrar se queda: no molesta y se sobrescribe si se vuelve a añadir.
         }
     }
 
@@ -288,7 +540,9 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task LoadReleasesAsync(DiscogsListDescriptor list)
     {
         _loadCts?.Cancel();
+        _shownListKey = list.Key;
         Releases.Clear();
+        FoundYears = new Dictionary<long, int>(); // los de la nueva fuente ya vienen en sus discos
         FocusedRelease = null;
         UpdateStatus();
 
@@ -296,14 +550,20 @@ public sealed partial class MainViewModel : ObservableObject
         if (token is null) return;
 
         var cts = _loadCts = new CancellationTokenSource();
+        _loadingReleases = true;
+        var refresh = _refreshDiscographies;
+        _refreshDiscographies = false;
         IsBusy = true; BusyText = $"Cargando {list.Name}…"; BusyPercent = null;
         try
         {
-            var client = new DiscogsClient(_http, token);
+            var client = NewClient(token, refresh);
             var progress = new Progress<PageProgress>(p =>
             {
                 if (cts.IsCancellationRequested) return;
-                BusyText = $"Cargando {list.Name}… página {p.Page} de {p.Pages}";
+                // En una lista se cuentan elementos; si es un sello o artista de la lista, se dice cuál y su página.
+                BusyText = list.Kind == DiscogsListKind.UserList
+                    ? $"Cargando {list.Name}… elemento {p.Page} de {p.Pages}" + (p.Detail is null ? string.Empty : $" · {p.Detail}")
+                    : $"Cargando {list.Name}… página {p.Page} de {p.Pages}";
                 BusyPercent = p.Pages > 1 ? 100.0 * p.Page / p.Pages : null;
             });
             var releases = await client.GetListReleasesAsync(list, progress, cts.Token);
@@ -311,6 +571,9 @@ public sealed partial class MainViewModel : ObservableObject
 
             foreach (var r in releases) Releases.Add(r);
             UpdateStatus();
+            UpdateAddedCount(list, releases.Count);
+            if (Sources.SelectMany(n => n.Flatten()).FirstOrDefault(n => n.List?.Key == list.Key) is { } loaded && IsList(loaded))
+                OnListLoaded(loaded);
         }
         catch (OperationCanceledException) { }
         catch (DiscogsException ex)
@@ -322,10 +585,34 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (ReferenceEquals(_loadCts, cts))
             {
+                _loadingReleases = false;
                 IsBusy = false; BusyText = null; BusyPercent = null;
             }
         }
     }
+
+    /// <summary>
+    /// Pone al día el número de discos de una lista o sello al cargarlo (una lista con sellos o artistas
+    /// tiene muchos más discos que elementos). Los añadidos a mano lo guardan para la próxima vez.
+    /// </summary>
+    private void UpdateAddedCount(DiscogsListDescriptor list, int count)
+    {
+        if (list.Kind is not (DiscogsListKind.UserList or DiscogsListKind.Label)) return;
+        var node = Sources.SelectMany(n => n.Flatten()).FirstOrDefault(n => n.List?.Key == list.Key);
+        if (node is null) return;
+        node.Count = count;
+        if (!node.IsRemovable) return;
+        var saved = SavedSources(list.Kind).FirstOrDefault(s => s.Id == list.Id);
+        if (saved is not null && saved.Count != count)
+        {
+            saved.Count = count;
+            SaveSources(list.Kind);
+        }
+    }
+
+    /// <summary>Cliente que guarda y reutiliza los discos de cada sello y artista (salvo al recargar).</summary>
+    private DiscogsClient NewClient(string token, bool refreshDiscographies = false) =>
+        new(_http, token) { Sources = _services.SourceCache, RefreshSources = refreshDiscographies };
 
     // ------------------------------------------------------------------ nivel 3: pistas
 
@@ -398,7 +685,27 @@ public sealed partial class MainViewModel : ObservableObject
     /// todos a la vez, con un botón para volver a intentarlo.
     /// </summary>
     [RelayCommand(CanExecute = nameof(CanAct))]
-    private async Task AddReleasesAsync(IList? items)
+    private Task AddReleasesAsync(IList? items) => AddFromReleasesAsync(items, all => all, "Añadir discos completos");
+
+    /// <summary>
+    /// Como «Añadir discos completos», pero sólo el primer corte de la cara A de cada disco marcado
+    /// (A1; si el disco no tiene cara A, su primera pista).
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanAct))]
+    private Task AddSideAAsync(IList? items) => AddFromReleasesAsync(items, all =>
+    {
+        var list = all.ToList();
+        var first = SideA.FirstTrackIndex(list.Select(t => t.Track).ToList());
+        return first < 0 ? [] : [list[first]];
+    }, "Añadir sólo A1");
+
+    /// <summary>
+    /// Lee el tracklist de los discos marcados y añade las pistas que elige <paramref name="pick"/> (de todas
+    /// las del disco). Un disco que falla no interrumpe a los demás: al final se reintentan una vez y, si
+    /// alguno sigue fallando, se avisa de todos a la vez, con un botón para volver a intentarlo.
+    /// </summary>
+    private async Task AddFromReleasesAsync(IList? items, Func<IEnumerable<TrackSelection>, IEnumerable<TrackSelection>> pick,
+        string buttonName)
     {
         if (items is null) return;
         var complete = ReleasesFullySelected();
@@ -410,31 +717,33 @@ public sealed partial class MainViewModel : ObservableObject
             IsBusy = true;
             try
             {
-                failed = await ReadReleasesAsync(pending, "Leyendo pistas");
+                failed = await ReadReleasesAsync(pending, "Leyendo pistas", pick);
                 if (failed.Count > 0)
                 {
                     BusyText = $"Reintentando {Plural(failed.Count, "disco que ha fallado", "discos que han fallado")}…";
                     BusyPercent = null;
                     await Task.Delay(RetryPause);
-                    failed = await ReadReleasesAsync(failed.Select(f => f.Release).ToList(), "Reintentando");
+                    failed = await ReadReleasesAsync(failed.Select(f => f.Release).ToList(), "Reintentando", pick);
                 }
             }
             finally
             {
                 IsBusy = false; BusyText = null; BusyPercent = null;
+                ApplyKnownYearsToShownList(); // los discos leídos ya saben su año
             }
 
             if (failed.Count == 0) return;
             var message = $"No se han podido leer las pistas de {Plural(failed.Count, "disco", "discos")}, ni al reintentarlo:\n\n" +
                           FormatFailures(failed.Select(f => (f.Release.DisplayName, f.Error)).ToList()) +
-                          "\n\nPuedes reintentarlo ahora o, más tarde, volver a marcarlos y pulsar «Añadir discos completos».";
+                          $"\n\nPuedes reintentarlo ahora o, más tarde, volver a marcarlos y pulsar «{buttonName}».";
             if (AskAction?.Invoke("Discogs", message, MessageKind.Warning, "Reintentar") != true) return;
             pending = failed.Select(f => f.Release).ToList();
         }
     }
 
-    /// <summary>Lee el tracklist de cada disco y añade sus pistas; devuelve los que han fallado, sin avisar.</summary>
-    private async Task<List<(ReleaseSummary Release, string Error)>> ReadReleasesAsync(IReadOnlyList<ReleaseSummary> releases, string verb)
+    /// <summary>Lee el tracklist de cada disco y añade las pistas elegidas; devuelve los que han fallado, sin avisar.</summary>
+    private async Task<List<(ReleaseSummary Release, string Error)>> ReadReleasesAsync(IReadOnlyList<ReleaseSummary> releases, string verb,
+        Func<IEnumerable<TrackSelection>, IEnumerable<TrackSelection>> pick)
     {
         var failed = new List<(ReleaseSummary, string)>();
         for (var i = 0; i < releases.Count; i++)
@@ -445,7 +754,7 @@ public sealed partial class MainViewModel : ObservableObject
             try
             {
                 var details = await GetDetailsAsync(r.ReleaseId, CancellationToken.None);
-                AddUnique(ToSelections(r, details));
+                AddUnique(pick(ToSelections(r, details)));
             }
             catch (DiscogsException ex)
             {
@@ -528,9 +837,10 @@ public sealed partial class MainViewModel : ObservableObject
 
         if (tokenChanged)
         {
+            StopFindingYears();
             // El detalle de los discos (caché en disco) no depende de la cuenta: se conserva.
             if (nowHasToken)
-                await RefreshSourcesAsync();
+                await LoadSourcesAsync();
             else
             {
                 Sources.Clear();
@@ -574,11 +884,7 @@ public sealed partial class MainViewModel : ObservableObject
             _services.Settings.LastOutputFolder = folder;
             _services.Save();
 
-            var rip = new RipService(
-                new DiscogsClient(_http, token),
-                new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, _services.Settings.AudioQuality, _services.Paths.TempDirectory)),
-                new CoverArtEmbedder(ffmpeg, _services.Paths.TempDirectory),
-                _services.Releases);
+            var rip = CreateRipService(token, ytDlp, ffmpeg);
 
             // El tiempo estimado se cuenta por pasada: la de descarga y, aparte, cada una de reintento.
             var eta = new RipEta();
@@ -602,6 +908,8 @@ public sealed partial class MainViewModel : ObservableObject
             // quedan, se avisa de todas juntas y se ofrece reintentarlas tantas veces como se quiera.
             // El reloj sólo corre mientras se descarga, no mientras el aviso espera respuesta.
             DownloadMarks = new Dictionary<string, TrackMark>();
+            _markedItems = new();
+            _markedFolder = folder;
             var startedAt = DateTime.Now;
             var clock = Stopwatch.StartNew();
             var result = await rip.RipAsync(Selected.ToList(), folder, progress, cts.Token);
@@ -614,6 +922,8 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 clock.Stop();
                 DownloadMarks = BuildDownloadMarks(fallbacks, result.Failures);
+                _markedItems = fallbacks.Select(f => f.Item).Concat(result.Failures.Select(f => f.Item))
+                    .ToDictionary(i => i.Selection.Key);
                 // Informe en el escritorio si algo no ha ido del todo bien; una vez creado, se mantiene al día.
                 string? logNote = null;
                 if (result.Failures.Count > 0 || fallbacks.Count > 0 || logPath is not null)
@@ -648,7 +958,136 @@ public sealed partial class MainViewModel : ObservableObject
             IsBusy = false; IsDownloading = false; BusyText = null; BusyPercent = null;
             _downloadCts = null;
             cts.Dispose();
+            ApplyKnownYearsToShownList(); // lo leído de Discogs para las etiquetas ID3 trae el año
         }
+    }
+
+    /// <param name="cookiesFromBrowser">Sesión de navegador para yt-dlp (<see cref="BrowserSession.Argument"/>); null = sin sesión.</param>
+    private RipService CreateRipService(string token, string ytDlp, string ffmpeg, string? cookiesFromBrowser = null) =>
+        new(new DiscogsClient(_http, token),
+            new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, _services.Settings.AudioQuality, _services.Paths.TempDirectory)
+            {
+                CookiesFromBrowser = cookiesFromBrowser,
+            }),
+            new CoverArtEmbedder(ffmpeg, _services.Paths.TempDirectory),
+            _services.Releases);
+
+    /// <summary>
+    /// La pista salió en amarillo o rojo en la última descarga (o ya está en verde, para cambiar la URL):
+    /// se puede bajar de una URL manual.
+    /// </summary>
+    public bool CanDownloadFromManualUrl(TrackSelection track) =>
+        DownloadMarks.ContainsKey(track.Key) && _markedItems.ContainsKey(track.Key);
+
+    /// <summary>
+    /// Doble clic en una pista marcada de Seleccionados: abre el popup de la URL manual, que baja la pista
+    /// con <see cref="DownloadFromUrlsAsync"/> sin cerrarse (si falla, el error sale en él).
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanAct))]
+    private void DownloadFromManualUrl(TrackSelection? track)
+    {
+        if (track is null || !CanDownloadFromManualUrl(track) || _markedFolder is null) return;
+        var name = $"{track.Release.Artist} — {track.Track.Title}";
+        AskManualUrl?.Invoke(name, (urls, progress, confirmSession, ct) =>
+            DownloadFromUrlsAsync(track, name, urls.ToList(), progress, confirmSession, ct));
+    }
+
+    /// <summary>
+    /// Baja la pista de la primera de <paramref name="urls"/> (YouTube, SoundCloud, Bandcamp…) que funcione,
+    /// probándolas por orden, a la misma carpeta y con el mismo nombre; si ya había un MP3 bajado de otra
+    /// fuente, lo sustituye. Todas se prueban primero sin sesión. Si ninguna sale y alguna pide iniciarla
+    /// (edad, "no eres un bot"…), y sólo tras confirmarlo una vez, ésas se reintentan con la sesión de cada
+    /// navegador instalado. Si sale bien, la pista queda en verde.
+    /// </summary>
+    /// <returns>null si ha salido bien; si no, los errores para mostrarlos en el popup.</returns>
+    private async Task<string?> DownloadFromUrlsAsync(TrackSelection track, string name, List<string> urls,
+        IProgress<ManualUrlProgress> progress, Func<string, bool> confirmSession, CancellationToken ct)
+    {
+        var token = _services.DiscogsToken;
+        if (token is null) return "Configura primero tu token de Discogs en ⚙.";
+        var ffmpeg = _services.Locator.FindFfmpeg(_services.Settings.FfmpegPath);
+        if (ffmpeg is null)
+            return "yt-dlp necesita ffmpeg para convertir el audio y no lo encuentro. Instálalo con «winget install Gyan.FFmpeg» o indica su ruta en ⚙.";
+        var item = _markedItems[track.Key];
+
+        IsBusy = true;
+        try
+        {
+            var ytDlp = await EnsureYtDlpAsync(p => progress.Report(new ManualUrlProgress("Descargando yt-dlp…", p)), ct);
+
+            async Task<string?> TryAsync(string url, BrowserSession? session)
+            {
+                var text = urls.Count == 1 ? "Descargando" : $"Probando la URL {urls.IndexOf(url) + 1} de {urls.Count}";
+                text += session is null ? "…" : $" con tu sesión de {session.Name}…";
+                progress.Report(new ManualUrlProgress(text, null));
+                var ripProgress = new Progress<RipProgress>(p => progress.Report(new ManualUrlProgress(text, p.OverallPercent)));
+                var result = await CreateRipService(token, ytDlp, ffmpeg, session?.Argument)
+                    .RipFromSourceAsync(item, url, _markedFolder!, ripProgress, ct);
+                if (result.Failures is [var failure, ..]) return failure.Error;
+                MarkManual(track, url, session, withoutCover: result.ReleasesWithoutCover.Count > 0);
+                return null;
+            }
+            string Describe(string url, string error) => urls.Count == 1 ? error : $"• {url}\n   → {error}";
+
+            var errors = new List<string>();
+            var needSignIn = new List<string>();
+            foreach (var url in urls)
+            {
+                var error = await TryAsync(url, null);
+                if (error is null) return null;
+                errors.Add(Describe(url, error));
+                if (YtDlpDownloader.NeedsSignIn(error)) needSignIn.Add(url);
+            }
+            var report = string.Join("\n\n", errors);
+            if (needSignIn.Count == 0) return report;
+
+            var sessions = BrowserSessions.FindInstalled();
+            if (sessions.Count == 0)
+                return $"{report}\n\nHace falta iniciar sesión, pero no he encontrado ningún navegador del que tomar la tuya.";
+            var which = urls.Count == 1 ? "Esta URL pide iniciar sesión para bajarla."
+                : needSignIn.Count == 1 ? $"Esta URL pide iniciar sesión para bajarla:\n{needSignIn[0]}"
+                : $"Estas URLs piden iniciar sesión para bajarla:\n{string.Join("\n", needSignIn)}";
+            var confirmed = confirmSession(
+                $"{name}\n\n{which}\n\n" +
+                $"¿Uso tu cuenta? Probaré con la sesión que tengas abierta en: {string.Join(", ", sessions.Select(s => s.Name))}. " +
+                "Sólo para esta pista.\n\nPara no usarla, cierra este aviso.");
+            if (!confirmed) return $"{report}\n\nNo se ha usado tu cuenta.";
+
+            var sessionErrors = new List<string>();
+            foreach (var url in needSignIn)
+                foreach (var session in sessions)
+                {
+                    var sessionError = await TryAsync(url, session);
+                    if (sessionError is null) return null;
+                    sessionErrors.Add(urls.Count == 1 ? $"• {session.Name}: {sessionError}" : $"• {url} con {session.Name}\n   → {sessionError}");
+                }
+            return $"{report}\n\nY con tu sesión, tampoco:\n\n{string.Join("\n\n", sessionErrors)}";
+        }
+        catch (OperationCanceledException)
+        {
+            return "Descarga cancelada.";
+        }
+        catch (Exception ex) when (ex is DiscogsException or YtDlpException or HttpRequestException or IOException or UnauthorizedAccessException)
+        {
+            return ex.Message;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    /// <summary>Deja la pista en verde; la escucha usa la misma URL (y la misma sesión, si hizo falta).</summary>
+    private void MarkManual(TrackSelection track, string url, BrowserSession? session, bool withoutCover)
+    {
+        var detail = $"URL:\n{url}";
+        if (session is not null) detail += $"\n\nCon tu sesión de {session.Name}.";
+        if (withoutCover) detail += "\n\nSin portada (Discogs no la tiene o no se pudo incrustar).";
+        detail += "\n\nDoble clic en Seleccionados para bajarla de otra URL.";
+        DownloadMarks = new Dictionary<string, TrackMark>(DownloadMarks)
+        {
+            [track.Key] = new TrackMark(TrackMarkKind.Manual, detail, url, session?.Argument),
+        };
     }
 
     /// <summary>"Descargando 12/956 · quedan ~48 min · Dogs · Sheep · Pigs".</summary>
@@ -665,13 +1104,15 @@ public sealed partial class MainViewModel : ObservableObject
         var marks = new Dictionary<string, TrackMark>();
         foreach (var f in fallbacks)
             marks[f.Item.Selection.Key] = new TrackMark(TrackMarkKind.Fallback,
-                $"Descargada de otra fuente (puede ser otra versión):\n{RipLog.DescribeSource(f.Source)}\n\n" +
-                DescribeAttempts(f.Failed), f.Source);
+                $"Se ha bajado de:\n{RipLog.DescribeSource(f.Source)}\n\nAntes falló:\n" +
+                DescribeAttempts(f.Failed) + ManualUrlHint, f.Source);
         foreach (var f in failures)
             marks[f.Item.Selection.Key] = new TrackMark(TrackMarkKind.Failed,
-                "No se ha podido descargar:\n\n" + DescribeAttempts(f.Attempts));
+                "Fuentes probadas:\n" + DescribeAttempts(f.Attempts) + ManualUrlHint);
         return marks;
     }
+
+    private const string ManualUrlHint = "\n\nDoble clic en Seleccionados para bajarla de una URL (YouTube, SoundCloud, Bandcamp…).";
 
     private static string DescribeAttempts(IEnumerable<RipAttempt> attempts) =>
         string.Join("\n", attempts.Select(a => $"{RipLog.DescribeSource(a.Source)}\n→ {a.Error}"));
@@ -809,14 +1250,19 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
+            // Una pista bajada de una URL manual con la sesión de un navegador se escucha con esa misma sesión.
+            DownloadMarks.TryGetValue(track.Key, out var mark);
             var previews = new TrackPreviewService(
-                new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, TempDirectory: _services.Paths.TempDirectory)),
+                new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, TempDirectory: _services.Paths.TempDirectory)
+                {
+                    CookiesFromBrowser = mark?.CookiesFromBrowser,
+                }),
                 Path.Combine(_services.Paths.TempDirectory, "previews"));
 
             string path;
-            if (DownloadMarks.TryGetValue(track.Key, out var mark) && mark.Source is { } downloadedFrom)
+            if (mark?.Source is { } downloadedFrom)
             {
-                // Bajada de otra fuente en la última descarga: suena justo esa, la que hay en el MP3.
+                // Bajada de otra fuente o de una URL manual: suena justo esa, la que hay en el MP3.
                 path = await previews.GetFromSourceAsync(track, downloadedFrom, ct: cts.Token);
             }
             else

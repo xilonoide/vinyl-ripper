@@ -29,6 +29,8 @@ public partial class MainWindow : Window
 
         vm.ShowMessage = (title, message, kind) => DarkMessageBox.Show(this, title, message, kind);
         vm.AskAction = (title, message, kind, action) => DarkMessageBox.ShowWithAction(this, title, message, kind, action);
+        vm.AskManualUrl = (trackName, download) => ManualUrlDialog.Show(this, trackName, download);
+        vm.AskSourceUrl = (title, hint, add) => AddSourceDialog.Show(this, title, hint, add);
         vm.RequestSettings = OpenSettingsDialog;
 
         RestorePlacement(services.Settings.Window);
@@ -55,6 +57,16 @@ public partial class MainWindow : Window
     }
 
     // ------------------------------------------------------------------ nivel 1: árbol
+
+    /// <summary>Los campos de año sólo admiten cifras.</summary>
+    private void YearBox_PreviewTextInput(object sender, TextCompositionEventArgs e) =>
+        e.Handled = !e.Text.All(char.IsAsciiDigit);
+
+    private void YearBox_Pasting(object sender, DataObjectPastingEventArgs e)
+    {
+        if (e.DataObject.GetData(typeof(string)) is not string text || !text.Trim().All(char.IsAsciiDigit))
+            e.CancelCommand();
+    }
 
     private void SourceTree_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
@@ -99,7 +111,15 @@ public partial class MainWindow : Window
 
     private void SelectedList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (ItemUnderMouse<TrackSelection>(SelectedList, e) is { } item && _vm.RemoveFromSelectedCommand.CanExecute(null))
+        if (ItemUnderMouse<TrackSelection>(SelectedList, e) is not { } item) return;
+
+        // Pista en amarillo o rojo tras la última descarga: en vez de quitarla, se pide una URL manual.
+        if (_vm.CanDownloadFromManualUrl(item))
+        {
+            if (_vm.DownloadFromManualUrlCommand.CanExecute(item))
+                _vm.DownloadFromManualUrlCommand.Execute(item);
+        }
+        else if (_vm.RemoveFromSelectedCommand.CanExecute(null))
             _vm.RemoveFromSelectedCommand.Execute(new[] { item });
     }
 

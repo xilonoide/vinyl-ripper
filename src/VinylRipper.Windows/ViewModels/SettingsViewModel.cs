@@ -112,24 +112,34 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     private void RefreshReleaseCache()
     {
-        ReleaseCacheCount = _services.Releases.Count;
-        ReleaseCacheText = ReleaseCacheCount switch
-        {
-            0 => "Vacía",
-            1 => "1 disco guardado",
-            var n => $"{n} discos guardados",
-        };
+        var releases = _services.Releases.Count;
+        var discographies = _services.SourceCache.Count;
+        ReleaseCacheCount = releases + discographies;
+        ReleaseCacheText = ReleaseCacheCount == 0 ? "Vacía" : Describe(releases, discographies) + (ReleaseCacheCount == 1 ? " guardado" : " guardados");
+    }
+
+    /// <summary>"3 discos", "1 sello o artista", "3 discos y 2 sellos, artistas o listas"…</summary>
+    private static string Describe(int releases, int discographies)
+    {
+        var parts = new List<string>();
+        if (releases > 0) parts.Add(releases == 1 ? "1 disco" : $"{releases} discos");
+        if (discographies > 0) parts.Add(discographies == 1 ? "1 sello, artista o lista" : $"{discographies} sellos, artistas o listas");
+        return string.Join(" y ", parts);
     }
 
     private bool CanClearReleaseCache() => ReleaseCacheCount > 0;
 
-    /// <summary>Borra la caché de discos: la próxima vez que se necesite cada uno se pedirá de nuevo a Discogs.</summary>
+    /// <summary>
+    /// Borra la caché de discos y la de sellos, artistas y listas: la próxima vez que se necesite cada cosa se
+    /// pedirá de nuevo a Discogs.
+    /// </summary>
     [RelayCommand(CanExecute = nameof(CanClearReleaseCache))]
     private void ClearReleaseCache()
     {
-        var removed = _services.Releases.Clear();
+        var releases = _services.Releases.Clear();
+        var discographies = _services.SourceCache.Clear();
         RefreshReleaseCache();
-        ReleaseCacheText = removed == 1 ? "✔ Vaciada (1 disco)" : $"✔ Vaciada ({removed} discos)";
+        ReleaseCacheText = releases + discographies == 0 ? "✔ Vaciada" : $"✔ Vaciada ({Describe(releases, discographies)})";
     }
 
     [RelayCommand]

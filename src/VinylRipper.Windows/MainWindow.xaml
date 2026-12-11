@@ -17,13 +17,15 @@
         <c:NullToVisibilityConverter x:Key="NullToVis" />
         <c:NullToVisibilityConverter x:Key="NullToVisInv" Invert="True" />
         <c:UrlToImageConverter x:Key="UrlToImage" />
+        <c:ReleaseMetaConverter x:Key="ReleaseMeta" />
         <c:PreviewStateConverter x:Key="PreviewState" />
-        <c:TrackMarkBrushConverter x:Key="TrackMarkBrush" FallbackBrush="#47FFD54F" FailedBrush="#4DE5534B" />
+        <c:TrackMarkBrushConverter x:Key="TrackMarkBrush" FallbackBrush="#47FFD54F" FailedBrush="#4DE5534B" ManualBrush="#475BC26A" />
         <c:TrackMarkTipConverter x:Key="TrackMarkTip" />
         <c:TrackMarkPlayVisibilityConverter x:Key="TrackMarkPlayVisibility" />
 
         <!-- En todas las listas de la ventana, las pistas de la última descarga que no fueron bien:
-             amarillo = bajada de otra fuente, rojo = sin bajar. El tooltip dice qué pasó. -->
+             amarillo = bajada de otra fuente, rojo = sin bajar, verde = bajada luego de una URL manual.
+             El tooltip dice qué pasó. -->
         <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
             <Setter Property="Background">
                 <Setter.Value>
@@ -82,10 +84,31 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock Text="{Binding Glyph}" Width="22" TextAlignment="Center" Margin="0,0,4,0" />
-                <TextBlock Grid.Column="1" Text="{Binding Name}" />
+                <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
                 <TextBlock Grid.Column="2" Text="{Binding CountText}" Style="{StaticResource Muted}" FontSize="11" Margin="8,0,4,0" />
+                <!-- Listas con discos sin año: 📅 busca sus años en Discogs (o para la búsqueda en curso). -->
+                <Button Grid.Column="3" Style="{StaticResource IconButton}" FontSize="11" Padding="2,0" MinWidth="20" MinHeight="18"
+                        ToolTip="{Binding YearsToolTip}" Visibility="{Binding ShowYearsButton, Converter={StaticResource BoolToVis}}"
+                        Command="{Binding DataContext.FindYearsCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        CommandParameter="{Binding}">
+                    <Grid>
+                        <TextBlock Text="📅" Visibility="{Binding IsFindingYears, Converter={StaticResource BoolToVisInv}}" />
+                        <c:Spinner Width="12" Height="12" Visibility="{Binding IsFindingYears, Converter={StaticResource BoolToVis}}" />
+                    </Grid>
+                </Button>
+                <!-- Sellos y Listas: ＋ añade uno por su URL; lo añadido a mano se quita con ✕. -->
+                <Button Grid.Column="4" Style="{StaticResource IconButton}" Content="＋" FontSize="12" Padding="2,0" MinWidth="20" MinHeight="18"
+                        ToolTip="{Binding AddToolTip}" Visibility="{Binding CanAdd, Converter={StaticResource BoolToVis}}"
+                        Command="{Binding DataContext.AddSourceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        CommandParameter="{Binding}" />
+                <Button Grid.Column="4" Style="{StaticResource IconButton}" Content="✕" FontSize="10" Padding="2,0" MinWidth="20" MinHeight="18"
+                        ToolTip="Quitar" Visibility="{Binding IsRemovable, Converter={StaticResource BoolToVis}}"
+                        Command="{Binding DataContext.RemoveSourceCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                        CommandParameter="{Binding}" />
             </Grid>
         </HierarchicalDataTemplate>
 
@@ -106,8 +129,14 @@
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Artist}" FontWeight="SemiBold" />
                     <TextBlock Text="{Binding Title}" />
+                    <!-- Año (o el ya encontrado, si el disco no lo traía) · formato -->
                     <TextBlock Style="{StaticResource Muted}" FontSize="11">
-                        <Run Text="{Binding Year, Mode=OneWay}" /><Run Text=" · " /><Run Text="{Binding Format, Mode=OneWay}" />
+                        <TextBlock.Text>
+                            <MultiBinding Converter="{StaticResource ReleaseMeta}">
+                                <Binding />
+                                <Binding Path="DataContext.FoundYears" RelativeSource="{RelativeSource AncestorType=Window}" />
+                            </MultiBinding>
+                        </TextBlock.Text>
                     </TextBlock>
                 </StackPanel>
             </Grid>
@@ -177,12 +206,23 @@
                 <TextBlock FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center">Vinyl Ripper</TextBlock>
             </StackPanel>
 
-            <Grid Grid.Column="2" Width="280" Margin="0,0,8,0">
-                <TextBox Text="{Binding SearchFilter, UpdateSourceTrigger=PropertyChanged}" />
-                <TextBlock Text="Filtrar discos por artista, título, año…" Style="{StaticResource Muted}" IsHitTestVisible="False"
-                           Margin="10,0,0,0" VerticalAlignment="Center"
-                           Visibility="{Binding SearchFilter, Converter={StaticResource NullToVisInv}}" />
-            </Grid>
+            <!-- Filtros de discos: años (desde / hasta, ambos incluidos) y texto (artista, título, formato). -->
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,8,0">
+                <TextBlock Text="Desde" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                <TextBox Width="64" MaxLength="4" HorizontalContentAlignment="Center" ToolTip="Discos de este año en adelante"
+                         Text="{Binding YearFromText, UpdateSourceTrigger=PropertyChanged}"
+                         PreviewTextInput="YearBox_PreviewTextInput" DataObject.Pasting="YearBox_Pasting" />
+                <TextBlock Text="Hasta" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="10,0,6,0" />
+                <TextBox Width="64" MaxLength="4" HorizontalContentAlignment="Center" ToolTip="Discos hasta este año, incluido"
+                         Text="{Binding YearToText, UpdateSourceTrigger=PropertyChanged}"
+                         PreviewTextInput="YearBox_PreviewTextInput" DataObject.Pasting="YearBox_Pasting" />
+                <Grid Width="280" Margin="12,0,0,0">
+                    <TextBox Text="{Binding SearchFilter, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Text="Filtrar discos por artista, título, formato…" Style="{StaticResource Muted}" IsHitTestVisible="False"
+                               Margin="10,0,0,0" VerticalAlignment="Center"
+                               Visibility="{Binding SearchFilter, Converter={StaticResource NullToVisInv}}" />
+                </Grid>
+            </StackPanel>
             <Button Grid.Column="3" Style="{StaticResource IconButton}" Content="⚙" ToolTip="Configuración"
                     Command="{Binding OpenSettingsCommand}" />
         </Grid>
@@ -206,7 +246,7 @@
                     </Grid.RowDefinitions>
                     <Grid>
                         <TextBlock Style="{StaticResource Heading}" Text="Fuente" />
-                        <Button Style="{StaticResource IconButton}" Content="↻" ToolTip="Recargar listas de Discogs" FontSize="13"
+                        <Button Style="{StaticResource IconButton}" Content="↻" ToolTip="Recargar de Discogs (también los discos guardados de sellos y artistas)" FontSize="13"
                                 Padding="4,0" MinHeight="22" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-4,0,0"
                                 Command="{Binding RefreshSourcesCommand}" />
                     </Grid>
@@ -216,7 +256,7 @@
                     <TextBlock Grid.Row="1" Style="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"
                                TextWrapping="Wrap" TextAlignment="Center" Margin="12" IsHitTestVisible="False"
                                Visibility="{Binding HasToken, Converter={StaticResource BoolToVisInv}}">
-                        Añade tu token de Discogs en ⚙ para ver tu colección, deseados, inventario y listas.
+                        Añade tu token de Discogs en ⚙ para ver tu colección, deseados, inventario, listas y sellos.
                     </TextBlock>
                 </Grid>
             </Border>
@@ -238,9 +278,15 @@
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
-                        <TextBlock Style="{StaticResource Heading}">
-                            <Run Text="Discos" /><Run Text=" (" /><Run Text="{Binding VisibleReleaseCount, Mode=OneWay}" /><Run Text=")" />
-                        </TextBlock>
+                        <Grid>
+                            <TextBlock Style="{StaticResource Heading}" VerticalAlignment="Center">
+                                <Run Text="Discos" /><Run Text=" (" /><Run Text="{Binding VisibleReleaseCount, Mode=OneWay}" /><Run Text=")" />
+                            </TextBlock>
+                            <!-- Orden de la lista: por año o por nombre (artista, título), en los dos sentidos. -->
+                            <ComboBox HorizontalAlignment="Right" VerticalAlignment="Top" Width="210" Margin="0,-6,0,4"
+                                      ToolTip="Ordenar los discos" ItemsSource="{Binding ReleaseOrders}" DisplayMemberPath="Label"
+                                      SelectedItem="{Binding SelectedReleaseOrder}" />
+                        </Grid>
                         <ListBox x:Name="ReleasesList" Grid.Row="1" ItemsSource="{Binding ReleasesView}"
                                  ItemTemplate="{StaticResource ReleaseTemplate}" SelectionMode="Extended"
                                  SelectionChanged="ReleasesList_SelectionChanged"
@@ -250,9 +296,14 @@
                                    Visibility="{Binding Releases.Count, Converter={StaticResource NullToVisInv}}">
                             Elige una fuente a la izquierda.
                         </TextBlock>
-                        <Button Grid.Row="2" Content="Añadir discos completos ➜" HorizontalAlignment="Right" Margin="0,8,0,0"
-                                ToolTip="Añade todas las pistas de los discos marcados (Ctrl / Shift + clic)"
-                                Command="{Binding AddReleasesCommand}" CommandParameter="{Binding SelectedItems, ElementName=ReleasesList}" />
+                        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+                            <Button Content="Añadir sólo A1 ➜" Margin="0,0,8,0"
+                                    ToolTip="Añade sólo el primer corte de la cara A (A1) de cada disco marcado (Ctrl / Shift + clic); si no tiene cara A, su primera pista"
+                                    Command="{Binding AddSideACommand}" CommandParameter="{Binding SelectedItems, ElementName=ReleasesList}" />
+                            <Button Content="Añadir discos completos ➜"
+                                    ToolTip="Añade todas las pistas de los discos marcados (Ctrl / Shift + clic)"
+                                    Command="{Binding AddReleasesCommand}" CommandParameter="{Binding SelectedItems, ElementName=ReleasesList}" />
+                        </StackPanel>
                     </Grid>
                 </Border>
 
@@ -381,6 +432,10 @@
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}" />
                 <TextBlock Text="{Binding StatusText}" Style="{StaticResource Muted}" VerticalAlignment="Center"
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisInv}}" />
+                <!-- Búsqueda de años en segundo plano: no bloquea nada, así que va aparte del aviso de ocupado. -->
+                <c:Spinner Width="12" Height="12" Margin="16,0,8,0" Visibility="{Binding YearsText, Converter={StaticResource NullToVis}}" />
+                <TextBlock Text="{Binding YearsText}" Style="{StaticResource Muted}" VerticalAlignment="Center" MaxWidth="520"
+                           TextTrimming="CharacterEllipsis" Visibility="{Binding YearsText, Converter={StaticResource NullToVis}}" />
             </StackPanel>
 
             <ProgressBar Grid.Row="1" Grid.ColumnSpan="4" Margin="0,10,0,0" Minimum="0" Maximum="100"

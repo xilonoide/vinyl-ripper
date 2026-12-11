@@ -75,7 +75,7 @@
             <Button Grid.Column="1" Margin="10,0,0,0" Content="Vaciar caché" Command="{Binding ClearReleaseCacheCommand}" />
         </Grid>
         <TextBlock Style="{StaticResource Hint}">
-            Pistas, vídeos y portada de cada disco ya consultado, para no volver a pedírselos a Discogs. Vacíala si algún disco ha cambiado allí: se volverá a pedir la próxima vez que haga falta.
+            Pistas, vídeos y portada de cada disco ya consultado, y los discos de cada sello, artista y lista ya cargados, para no volver a pedírselos a Discogs. Vacíala si algo ha cambiado allí: se volverá a pedir la próxima vez que haga falta. Para un sello o una lista concretos basta con abrirlo y pulsar ↻.
         </TextBlock>
 
         <!-- Salida -->

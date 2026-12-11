@@ -78,3 +78,24 @@ public sealed class UrlToImageConverter : IValueConverter
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) =>
         throw new NotSupportedException();
 }
+
+/// <summary>
+/// La línea de año y formato de un disco ("1996 · 12\"", o sólo lo que se sepa). Si el disco no traía año (los discos sueltos de las
+/// listas) y ya se ha encontrado, lo toma de la tabla de años encontrados (segundo valor), que se va llenando
+/// mientras se buscan: así el disco no se sustituye y no se pierde lo marcado en la lista.
+/// </summary>
+public sealed class ReleaseMetaConverter : IMultiValueConverter
+{
+    public object Convert(object?[] values, Type targetType, object? parameter, CultureInfo culture)
+    {
+        if (values is not [VinylRipper.Discogs.ReleaseSummary r, ..]) return string.Empty;
+        var year = r.Year;
+        if (year is null && values.Length > 1 && values[1] is IReadOnlyDictionary<long, int> found && found.TryGetValue(r.ReleaseId, out var y))
+            year = y;
+        // Sólo lo que haya: "1998 · 12\"", "1998" o "12\"", sin un punto colgando.
+        return string.Join(" · ", new[] { year?.ToString(), r.Format }.Where(p => !string.IsNullOrWhiteSpace(p)));
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+}
