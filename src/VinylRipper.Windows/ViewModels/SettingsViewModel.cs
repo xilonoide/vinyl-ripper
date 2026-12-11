@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net.Http;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -56,6 +57,14 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     [ObservableProperty] private string? _detectedYtDlp;
     [ObservableProperty] private string? _detectedFfmpeg;
+    [ObservableProperty] private string? _detectedDeno;
+
+    /// <summary>"Está todo instalado" o qué falta, sobre el botón «Instalar lo que falta».</summary>
+    [ObservableProperty] private string _toolsSummary = string.Empty;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(InstallMissingCommand))]
+    private bool _anyToolMissing;
 
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private string? _busyText;
@@ -108,6 +117,18 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         DetectedYtDlp = _services.Locator.FindYtDlp(_services.Settings.YtDlpPath);
         DetectedFfmpeg = _services.Locator.FindFfmpeg(_services.Settings.FfmpegPath);
+        DetectedDeno = _services.Locator.FindDeno();
+
+        var missing = MissingTools().Select(ToolInstaller.DisplayName).ToList();
+        AnyToolMissing = missing.Count > 0;
+        ToolsSummary = missing.Count == 0 ? "✔ Está todo instalado." : "Falta: " + string.Join(", ", missing) + ".";
+    }
+
+    private IEnumerable<Tool> MissingTools()
+    {
+        if (DetectedYtDlp is null) yield return Tool.YtDlp;
+        if (DetectedFfmpeg is null) yield return Tool.Ffmpeg;
+        if (DetectedDeno is null) yield return Tool.Deno;
     }
 
     private void RefreshReleaseCache()
@@ -171,23 +192,56 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>Botones «Descargar / actualizar» de cada herramienta: baja su última versión a tools/.</summary>
     [RelayCommand]
-    private async Task InstallYtDlpAsync()
+    private Task InstallToolAsync(Tool tool) => InstallAsync([tool]);
+
+    private bool CanInstallMissing() => AnyToolMissing;
+
+    /// <summary>Descarga, una tras otra, las herramientas que no se encuentran.</summary>
+    [RelayCommand(CanExecute = nameof(CanInstallMissing))]
+    private Task InstallMissingAsync() => InstallAsync(MissingTools().ToList());
+
+    [ObservableProperty] private string? _toolsError;
+
+    private async Task InstallAsync(IReadOnlyList<Tool> tools)
     {
-        IsBusy = true; BusyText = "Descargando yt-dlp…"; BusyPercent = null;
+        if (IsBusy || tools.Count == 0) return;
+        ToolsError = null;
+        var installer = new ToolInstaller(_http, _services.Locator);
+        IsBusy = true;
         try
         {
-            var installer = new YtDlpInstaller(_http, _services.Locator);
-            var progress = new Progress<DownloadProgress>(p => BusyPercent = p.Percent);
-            var path = await installer.InstallAsync(progress);
-            // Si el usuario tenía una ruta manual, la vaciamos para que use la recién descargada.
-            if (!string.IsNullOrWhiteSpace(YtDlpPath) && !string.Equals(YtDlpPath, path, StringComparison.OrdinalIgnoreCase))
-                YtDlpPath = string.Empty;
-            RefreshDetected();
+            for (var i = 0; i < tools.Count; i++)
+            {
+                var name = ToolInstaller.DisplayName(tools[i]);
+                var step = tools.Count > 1 ? $" ({i + 1} de {tools.Count})" : string.Empty;
+                BusyText = $"Descargando {name}{step}…"; BusyPercent = null;
+                var progress = new Progress<DownloadProgress>(p =>
+                {
+                    BusyPercent = p.Percent;
+                    BusyText = $"Descargando {name}{step}… {p.BytesReceived / 1_048_576.0:0.0} MB" +
+                               (p.TotalBytes is { } t ? $" de {t / 1_048_576.0:0.0} MB" : string.Empty);
+                });
+                try
+                {
+                    var path = await installer.InstallAsync(tools[i], progress);
+                    // Si había una ruta manual, se vacía para que se use la recién descargada.
+                    if (tools[i] == Tool.YtDlp && !string.IsNullOrWhiteSpace(YtDlpPath) && !string.Equals(YtDlpPath, path, StringComparison.OrdinalIgnoreCase))
+                        YtDlpPath = string.Empty;
+                    if (tools[i] == Tool.Ffmpeg && !string.IsNullOrWhiteSpace(FfmpegPath) && !string.Equals(FfmpegPath, path, StringComparison.OrdinalIgnoreCase))
+                        FfmpegPath = string.Empty;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    ToolsError = $"✖ No se pudo descargar {name}: {ex.Message}";
+                }
+            }
         }
         finally
         {
             IsBusy = false; BusyText = null; BusyPercent = null;
+            RefreshDetected();
         }
     }
 }

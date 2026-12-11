@@ -974,6 +974,7 @@ public sealed partial class MainViewModel : ObservableObject
             new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, _services.Settings.AudioQuality, _services.Paths.TempDirectory)
             {
                 CookiesFromBrowser = cookiesFromBrowser,
+                DenoPath = _services.Locator.FindDeno(),
             }),
             new CoverArtEmbedder(ffmpeg, _services.Paths.TempDirectory),
             _services.Releases);
@@ -1013,7 +1014,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (token is null) return "Configura primero tu token de Discogs en ⚙.";
         var ffmpeg = _services.Locator.FindFfmpeg(_services.Settings.FfmpegPath);
         if (ffmpeg is null)
-            return "yt-dlp necesita ffmpeg para convertir el audio y no lo encuentro. Instálalo con «winget install Gyan.FFmpeg» o indica su ruta en ⚙.";
+            return "yt-dlp necesita ffmpeg para convertir el audio y no está instalado: en ⚙ → Herramientas, «Instalar lo que falta» lo descarga.";
         var item = _markedItems[track.Key];
 
         IsBusy = true;
@@ -1186,6 +1187,13 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Ruta de yt-dlp; si no está, lo descarga a Documentos/vinyl-ripper/tools.</summary>
     private async Task<string> EnsureYtDlpAsync(Action<double?>? onInstallProgress, CancellationToken ct)
     {
+        // Si se está actualizando, se espera a la versión nueva (y no se usa el exe mientras se sustituye).
+        if (_ytDlpUpdate is { IsCompleted: false } update)
+        {
+            try { await update.WaitAsync(ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { /* falló: se sigue con la que había */ }
+        }
+
         var found = _services.Locator.FindYtDlp(_services.Settings.YtDlpPath);
         if (found is not null) return found;
 
@@ -1213,9 +1221,8 @@ public sealed partial class MainViewModel : ObservableObject
         if (ffmpeg is null)
         {
             ShowMessage?.Invoke("Falta ffmpeg",
-                "yt-dlp necesita ffmpeg para convertir el audio y no lo encuentro en el PATH.\n\n" +
-                "Instálalo con:\n    winget install Gyan.FFmpeg\n\n" +
-                "o indica su ruta en ⚙ Configuración.", MessageKind.Warning);
+                "yt-dlp necesita ffmpeg para convertir el audio y no está instalado.\n\n" +
+                "En ⚙ Configuración → Herramientas, «Instalar lo que falta» lo descarga (o indica ahí su ruta).", MessageKind.Warning);
         }
         return ffmpeg;
     }
@@ -1262,6 +1269,7 @@ public sealed partial class MainViewModel : ObservableObject
                 new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, TempDirectory: _services.Paths.TempDirectory)
                 {
                     CookiesFromBrowser = mark?.CookiesFromBrowser,
+                    DenoPath = _services.Locator.FindDeno(),
                 }),
                 Path.Combine(_services.Paths.TempDirectory, "previews"));
 

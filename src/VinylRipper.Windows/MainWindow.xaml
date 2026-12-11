@@ -431,6 +431,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
@@ -451,16 +452,27 @@
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}" />
                 <TextBlock Text="{Binding StatusText}" Style="{StaticResource Muted}" VerticalAlignment="Center"
                            Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisInv}}" />
-                <!-- Búsqueda de años en segundo plano: no bloquea nada, así que va aparte del aviso de ocupado. -->
-                <c:Spinner Width="12" Height="12" Margin="16,0,8,0" Visibility="{Binding YearsText, Converter={StaticResource NullToVis}}" />
-                <TextBlock Text="{Binding YearsText}" Style="{StaticResource Muted}" VerticalAlignment="Center" MaxWidth="520"
-                           TextTrimming="CharacterEllipsis" Visibility="{Binding YearsText, Converter={StaticResource NullToVis}}" />
             </StackPanel>
 
             <ProgressBar Grid.Row="1" Grid.ColumnSpan="4" Margin="0,10,0,0" Minimum="0" Maximum="100"
                          Value="{Binding BusyPercent, Mode=OneWay, TargetNullValue=0}"
                          IsIndeterminate="{Binding IsProgressIndeterminate}"
                          Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}" />
+
+            <!-- Tareas en segundo plano (búsqueda de años, actualización de yt-dlp): cada una en su línea, para
+                 verlas a la vez que una descarga. -->
+            <StackPanel Grid.Row="2" Grid.ColumnSpan="4" HorizontalAlignment="Right">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0"
+                            Visibility="{Binding YearsText, Converter={StaticResource NullToVis}}">
+                    <c:Spinner Width="12" Height="12" Margin="0,0,8,0" />
+                    <TextBlock Text="{Binding YearsText}" Style="{StaticResource Muted}" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0"
+                            Visibility="{Binding UpdateText, Converter={StaticResource NullToVis}}">
+                    <c:Spinner Width="12" Height="12" Margin="0,0,8,0" />
+                    <TextBlock Text="{Binding UpdateText}" Style="{StaticResource Muted}" VerticalAlignment="Center" />
+                </StackPanel>
+            </StackPanel>
         </Grid>
     </Grid>
 </Window>

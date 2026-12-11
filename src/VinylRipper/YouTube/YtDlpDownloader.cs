@@ -11,6 +11,12 @@ public sealed record YtDlpOptions(string YtDlpPath, string? FfmpegPath, int Audi
     /// para lo que pide iniciar sesión. null = sin sesión, que es lo normal: sólo se usa si el usuario lo confirma.
     /// </summary>
     public string? CookiesFromBrowser { get; init; }
+
+    /// <summary>
+    /// Ruta de deno, con el que yt-dlp resuelve los retos de JavaScript de YouTube (sin él faltan formatos
+    /// y algunas descargas fallan). null = que lo busque yt-dlp en el PATH.
+    /// </summary>
+    public string? DenoPath { get; init; }
 }
 
 public sealed class YtDlpException : Exception
@@ -184,6 +190,12 @@ public sealed class YtDlpDownloader : IAudioDownloader
         {
             yield return "--ffmpeg-location";
             yield return _options.FfmpegPath;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_options.DenoPath))
+        {
+            yield return "--js-runtimes";
+            yield return "deno:" + _options.DenoPath;
         }
 
         if (!string.IsNullOrWhiteSpace(_options.CookiesFromBrowser))

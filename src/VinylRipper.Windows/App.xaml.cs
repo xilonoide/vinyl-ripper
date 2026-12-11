@@ -14,6 +14,14 @@ public partial class App : Application
     /// <summary>Tiempo mínimo que se ve la pantalla de inicio, aunque la app arranque antes.</summary>
     private static readonly TimeSpan MinSplashTime = TimeSpan.FromSeconds(3);
 
+    /// <summary>
+    /// Lo más que se alarga la pantalla de inicio esperando a saber si hay un yt-dlp más nuevo: sin red o con
+    /// GitHub lento, se abre igual y la comprobación se da por perdida.
+    /// </summary>
+    private static readonly TimeSpan MaxUpdateCheck = TimeSpan.FromSeconds(8);
+
+    private Task<YtDlpUpdate?> _ytDlpCheck = Task.FromResult<YtDlpUpdate?>(null);
+
     private readonly SplashScreen _splash;
     private readonly Stopwatch _splashClock;
     private AppPaths? _paths;
@@ -45,9 +53,12 @@ public partial class App : Application
             new TokenProtector(new MachineKeyMaterialProvider()),
             new ToolLocator(paths));
 
-        var window = new MainWindow(new MainViewModel(services), services);
+        _ytDlpCheck = CheckYtDlpAsync(services); // mientras se ve la pantalla de inicio
+
+        var vm = new MainViewModel(services);
+        var window = new MainWindow(vm, services);
         MainWindow = window;
-        _ = ShowWindowWhenReadyAsync(window);
+        _ = ShowWindowWhenReadyAsync(window, vm);
     }
 
     /// <summary>
@@ -55,14 +66,38 @@ public partial class App : Application
     /// La pantalla de inicio sigue encima hasta que la ventana ha pintado su primer fotograma, así que
     /// si arrancar tarda más de eso, se sigue viendo hasta que la ventana está lista.
     /// </summary>
-    private async Task ShowWindowWhenReadyAsync(Window window)
+    private async Task ShowWindowWhenReadyAsync(Window window, MainViewModel vm)
     {
         var remaining = MinSplashTime - _splashClock.Elapsed;
-        if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
+        await Task.WhenAll(
+            remaining > TimeSpan.Zero ? Task.Delay(remaining) : Task.CompletedTask,
+            Task.WhenAny(_ytDlpCheck, Task.Delay(MaxUpdateCheck)));
 
-        window.ContentRendered += (_, _) => _splash.Close(TimeSpan.FromMilliseconds(300));
+        window.ContentRendered += (_, _) =>
+        {
+            _splash.Close(TimeSpan.FromMilliseconds(300));
+            // Con la ventana ya a la vista, si hay un yt-dlp más nuevo se pregunta si bajarlo.
+            if (_ytDlpCheck is { IsCompletedSuccessfully: true, Result: { } update })
+                _ = vm.OfferYtDlpUpdateAsync(update);
+        };
         window.Show();
         window.Activate();
+    }
+
+    /// <summary>
+    /// ¿Hay un yt-dlp más nuevo que el instalado? Sólo si lo gestiona la aplicación (si en ⚙ hay una ruta
+    /// puesta a mano, es cosa del usuario) y ya está instalado (si no, se descarga el último al usarlo).
+    /// </summary>
+    private static async Task<YtDlpUpdate?> CheckYtDlpAsync(AppServices services)
+    {
+        if (!string.IsNullOrWhiteSpace(services.Settings.YtDlpPath)) return null;
+        var ytDlp = services.Locator.FindYtDlp(null);
+        if (ytDlp is null) return null;
+
+        using var http = new System.Net.Http.HttpClient();
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(VinylRipper.Discogs.DiscogsClient.UserAgent);
+        using var cts = new CancellationTokenSource(MaxUpdateCheck);
+        return await YtDlpUpdates.CheckAsync(http, ytDlp, cts.Token);
     }
 
     /// <summary>

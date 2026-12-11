@@ -98,8 +98,8 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 Type: filesandordirs; Name: "{app}\logs"
 
 [Messages]
-spanish.WelcomeLabel2=Este programa instalará [name/ver] en tu equipo, sólo para tu usuario (no hace falta ser administrador).%n%nVinyl Ripper necesita ffmpeg para convertir a MP3. Si no lo tienes, instálalo con:%n    winget install Gyan.FFmpeg
-english.WelcomeLabel2=This will install [name/ver] on your computer, for your user only (no administrator rights needed).%n%nVinyl Ripper needs ffmpeg to convert to MP3. If you don't have it, install it with:%n    winget install Gyan.FFmpeg
+spanish.WelcomeLabel2=Este programa instalará [name/ver] en tu equipo, sólo para tu usuario (no hace falta ser administrador).%n%nVinyl Ripper necesita ffmpeg (y conviene deno) para bajar y convertir a MP3. Si no los tienes, la aplicación los descarga desde Configuración (⚙) → Herramientas → «Instalar lo que falta».
+english.WelcomeLabel2=This will install [name/ver] on your computer, for your user only (no administrator rights needed).%n%nVinyl Ripper needs ffmpeg (and ideally deno) to download and convert to MP3. If you don't have them, the app downloads them from Settings (⚙) → Herramientas → «Instalar lo que falta».
 
 [Code]
 // Aviso (no bloqueante) al final si ffmpeg no está en el PATH del usuario.
@@ -140,5 +140,5 @@ spanish.RemoveDataQuestion=¿Quieres eliminar también la carpeta de datos de Vi
 english.RemoveDataQuestion=Do you also want to remove the Vinyl Ripper data folder?%n%n%1%n%nIt contains the settings (including your Discogs token), yt-dlp and ALL downloaded MP3 files. This cannot be undone.
 spanish.RemoveDataFailed=No se pudo eliminar por completo la carpeta:%n%n%1%n%nPuede que algún archivo esté en uso. Bórrala a mano cuando quieras.
 english.RemoveDataFailed=The folder could not be completely removed:%n%n%1%n%nSome file may be in use. You can delete it manually later.
-spanish.FfmpegMissing=No se ha encontrado ffmpeg en el PATH.%n%nVinyl Ripper lo necesita para generar los MP3. Puedes instalarlo con:%n%n    winget install Gyan.FFmpeg%n%no indicar su ruta en la configuración (⚙) de la aplicación.
-english.FfmpegMissing=ffmpeg was not found on your PATH.%n%nVinyl Ripper needs it to produce MP3 files. You can install it with:%n%n    winget install Gyan.FFmpeg%n%nor set its path in the application settings (⚙).
+spanish.FfmpegMissing=No se ha encontrado ffmpeg en el PATH.%n%nVinyl Ripper lo necesita para generar los MP3. La aplicación lo descarga desde Configuración (⚙) → Herramientas → «Instalar lo que falta», o puedes indicar allí su ruta.
+english.FfmpegMissing=ffmpeg was not found on your PATH.%n%nVinyl Ripper needs it to produce MP3 files. The app downloads it from Settings (⚙) → Herramientas → «Instalar lo que falta», or you can set its path there.

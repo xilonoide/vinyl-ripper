@@ -39,27 +39,7 @@ public sealed class YtDlpInstaller
     {
         var target = _locator.BundledYtDlpPath;
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-        var tmp = target + ".download";
-
-        using var response = await _http.GetAsync(ReleaseBase + AssetName, HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
-
-        var total = response.Content.Headers.ContentLength;
-        await using (var source = await response.Content.ReadAsStreamAsync(ct))
-        await using (var file = File.Create(tmp))
-        {
-            var buffer = new byte[81920];
-            long received = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, ct)) > 0)
-            {
-                await file.WriteAsync(buffer.AsMemory(0, read), ct);
-                received += read;
-                progress?.Report(new DownloadProgress(received, total));
-            }
-        }
-
-        File.Move(tmp, target, overwrite: true);
+        await FileDownload.ToFileAsync(_http, ReleaseBase + AssetName, target, progress, ct);
 
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |

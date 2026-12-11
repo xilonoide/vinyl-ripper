@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:VinylRipper.Windows.ViewModels"
         xmlns:c="clr-namespace:VinylRipper.Windows.Controls"
+        xmlns:yt="clr-namespace:VinylRipper.YouTube;assembly=VinylRipper"
         d:DataContext="{d:DesignInstance vm:SettingsViewModel}"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -98,7 +99,21 @@
 
         <!-- Herramientas -->
         <TextBlock Style="{StaticResource Heading}" Margin="0,20,0,0">Herramientas</TextBlock>
-        <TextBlock Style="{StaticResource FieldLabel}" Margin="0,4,0,4">yt-dlp</TextBlock>
+        <Grid Margin="0,4,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding ToolsSummary}" VerticalAlignment="Center" />
+            <Button Grid.Column="1" Margin="10,0,0,0" Content="Instalar lo que falta" Command="{Binding InstallMissingCommand}" />
+        </Grid>
+        <TextBlock Style="{StaticResource Hint}">
+            Se descargan a Documentos\vinyl-ripper\tools, sin instalar nada en Windows ni pedir permisos. ffmpeg ocupa unos 100 MB.
+        </TextBlock>
+        <TextBlock Text="{Binding ToolsError}" Foreground="{StaticResource Brush.Error}" TextWrapping="Wrap"
+                   Visibility="{Binding ToolsError, Converter={StaticResource NullToVis}}" />
+
+        <TextBlock Style="{StaticResource FieldLabel}" Margin="0,12,0,4">yt-dlp</TextBlock>
         <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
@@ -107,7 +122,8 @@
             </Grid.ColumnDefinitions>
             <TextBox Text="{Binding YtDlpPath, UpdateSourceTrigger=PropertyChanged}" />
             <Button Grid.Column="1" Margin="10,0,0,0" Content="Elegir…" Click="BrowseYtDlp_Click" />
-            <Button Grid.Column="2" Margin="10,0,0,0" Content="Descargar / actualizar" Command="{Binding InstallYtDlpCommand}" />
+            <Button Grid.Column="2" Margin="10,0,0,0" Content="Descargar / actualizar" Command="{Binding InstallToolCommand}"
+                    CommandParameter="{x:Static yt:Tool.YtDlp}" />
         </Grid>
         <TextBlock Style="{StaticResource Hint}">
             <Run Text="Vacío = autodetectar. Ahora mismo: " /><Run Text="{Binding DetectedYtDlp, Mode=OneWay, TargetNullValue='no encontrado (se descargará solo al primer uso)'}" />
@@ -118,12 +134,29 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <TextBox Text="{Binding FfmpegPath, UpdateSourceTrigger=PropertyChanged}" />
             <Button Grid.Column="1" Margin="10,0,0,0" Content="Elegir…" Click="BrowseFfmpeg_Click" />
+            <Button Grid.Column="2" Margin="10,0,0,0" Content="Descargar / actualizar" Command="{Binding InstallToolCommand}"
+                    CommandParameter="{x:Static yt:Tool.Ffmpeg}" />
         </Grid>
         <TextBlock Style="{StaticResource Hint}">
-            <Run Text="Necesario para convertir el audio. Vacío = buscar en PATH. Ahora mismo: " /><Run Text="{Binding DetectedFfmpeg, Mode=OneWay, TargetNullValue='no encontrado — instala con: winget install Gyan.FFmpeg'}" />
+            <Run Text="Necesario para convertir el audio y escribir portada y etiquetas. Vacío = autodetectar. Ahora mismo: " /><Run Text="{Binding DetectedFfmpeg, Mode=OneWay, TargetNullValue='no encontrado'}" />
+        </TextBlock>
+
+        <TextBlock Style="{StaticResource FieldLabel}">deno</TextBlock>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding DetectedDeno, TargetNullValue='no encontrado'}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <Button Grid.Column="1" Margin="10,0,0,0" Content="Descargar / actualizar" Command="{Binding InstallToolCommand}"
+                    CommandParameter="{x:Static yt:Tool.Deno}" />
+        </Grid>
+        <TextBlock Style="{StaticResource Hint}">
+            Con él yt-dlp resuelve los retos de JavaScript de YouTube; sin él faltan formatos y algunas pistas no se pueden bajar.
         </TextBlock>
 
         <!-- Ocupado -->
