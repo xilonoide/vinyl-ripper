@@ -291,11 +291,30 @@
                                  ItemTemplate="{StaticResource ReleaseTemplate}" SelectionMode="Extended"
                                  SelectionChanged="ReleasesList_SelectionChanged"
                                  MouseDoubleClick="ReleasesList_MouseDoubleClick" />
-                        <TextBlock Grid.Row="1" Style="{StaticResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   TextWrapping="Wrap" TextAlignment="Center" Margin="12" IsHitTestVisible="False"
-                                   Visibility="{Binding Releases.Count, Converter={StaticResource NullToVisInv}}">
+                        <TextBlock Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   TextWrapping="Wrap" TextAlignment="Center" Margin="12" IsHitTestVisible="False">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource Muted}">
+                                    <Setter Property="Visibility" Value="{Binding Releases.Count, Converter={StaticResource NullToVisInv}}" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsLoadingReleases}" Value="True">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
                             Elige una fuente a la izquierda.
                         </TextBlock>
+                        <!-- Cargando los discos de la fuente: su propio aviso, aquí, para no tapar el de la descarga de abajo. -->
+                        <StackPanel Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Width="300" IsHitTestVisible="False"
+                                    Visibility="{Binding IsLoadingReleases, Converter={StaticResource BoolToVis}}">
+                            <c:Spinner Width="20" Height="20" HorizontalAlignment="Center" />
+                            <TextBlock Text="{Binding ReleasesLoadingText}" Style="{StaticResource Muted}" Margin="0,10,0,0"
+                                       TextWrapping="Wrap" TextAlignment="Center" TextTrimming="None" />
+                            <ProgressBar Height="4" Margin="0,10,0,0" Minimum="0" Maximum="100"
+                                         Value="{Binding ReleasesLoadingPercent, Mode=OneWay, TargetNullValue=0}"
+                                         IsIndeterminate="{Binding IsReleasesLoadingIndeterminate}" />
+                        </StackPanel>
                         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
                             <Button Content="Añadir sólo A1 ➜" Margin="0,0,8,0"
                                     ToolTip="Añade sólo el primer corte de la cara A (A1) de cada disco marcado (Ctrl / Shift + clic); si no tiene cara A, su primera pista"

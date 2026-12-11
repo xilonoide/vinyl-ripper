@@ -104,6 +104,15 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private SourceNode? _selectedSource;
     [ObservableProperty] private ReleaseSummary? _focusedRelease;
     [ObservableProperty] private bool _isLoadingTracks;
+
+    /// <summary>Carga de los discos de la fuente elegida, con su propio aviso en la columna «Discos».</summary>
+    [ObservableProperty] private bool _isLoadingReleases;
+    [ObservableProperty] private string? _releasesLoadingText;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsReleasesLoadingIndeterminate))]
+    private double? _releasesLoadingPercent;
+
+    public bool IsReleasesLoadingIndeterminate => ReleasesLoadingPercent is null;
     [ObservableProperty] private string _searchFilter;
 
     /// <summary>Texto de los campos «Desde» y «Hasta»; cuentan cuando están vacíos o tienen un año de 4 cifras.</summary>
@@ -357,12 +366,9 @@ public sealed partial class MainViewModel : ObservableObject
         {
             _restoringState = false;
             // Si al elegir la fuente ha empezado a cargar sus discos, el aviso de "Cargando…" es suyo.
-            if (!_loadingReleases) { IsBusy = false; BusyText = null; }
+            IsBusy = false; BusyText = null;
         }
     }
-
-    /// <summary>Hay discos cargándose: su aviso de progreso no lo debe quitar otra carga que acabe antes.</summary>
-    private bool _loadingReleases;
 
     /// <summary>De qué fuente son los discos que se ven (o se están cargando) en «Discos».</summary>
     private string? _shownListKey;
@@ -550,10 +556,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (token is null) return;
 
         var cts = _loadCts = new CancellationTokenSource();
-        _loadingReleases = true;
         var refresh = _refreshDiscographies;
         _refreshDiscographies = false;
-        IsBusy = true; BusyText = $"Cargando {list.Name}…"; BusyPercent = null;
+        // Su propio aviso, en la columna «Discos»: no el de abajo, que es de la descarga y no se debe tapar ni
+        // quitar mientras sigue (ni dejar «Descargar MP3» activo a mitad).
+        IsLoadingReleases = true; ReleasesLoadingText = $"Cargando {list.Name}…"; ReleasesLoadingPercent = null;
         try
         {
             var client = NewClient(token, refresh);
@@ -561,10 +568,10 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 if (cts.IsCancellationRequested) return;
                 // En una lista se cuentan elementos; si es un sello o artista de la lista, se dice cuál y su página.
-                BusyText = list.Kind == DiscogsListKind.UserList
-                    ? $"Cargando {list.Name}… elemento {p.Page} de {p.Pages}" + (p.Detail is null ? string.Empty : $" · {p.Detail}")
+                ReleasesLoadingText = list.Kind == DiscogsListKind.UserList
+                    ? $"Cargando {list.Name}… elemento {p.Page} de {p.Pages}" + (p.Detail is null ? string.Empty : $"\n{p.Detail}")
                     : $"Cargando {list.Name}… página {p.Page} de {p.Pages}";
-                BusyPercent = p.Pages > 1 ? 100.0 * p.Page / p.Pages : null;
+                ReleasesLoadingPercent = p.Pages > 1 ? 100.0 * p.Page / p.Pages : null;
             });
             var releases = await client.GetListReleasesAsync(list, progress, cts.Token);
             if (cts.IsCancellationRequested) return;
@@ -585,8 +592,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (ReferenceEquals(_loadCts, cts))
             {
-                _loadingReleases = false;
-                IsBusy = false; BusyText = null; BusyPercent = null;
+                IsLoadingReleases = false; ReleasesLoadingText = null; ReleasesLoadingPercent = null;
             }
         }
     }
