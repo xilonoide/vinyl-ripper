@@ -29,6 +29,8 @@ public partial class MainWindow : Window
 
         vm.ShowMessage = (title, message, kind) => DarkMessageBox.Show(this, title, message, kind);
         vm.AskAction = (title, message, kind, action) => DarkMessageBox.ShowWithAction(this, title, message, kind, action);
+        vm.AskChoice = (title, message, kind, action, secondary) =>
+            DarkMessageBox.ShowWithChoice(this, title, message, kind, action, secondary);
         vm.AskManualUrl = (trackName, download) => ManualUrlDialog.Show(this, trackName, download);
         vm.AskSourceUrl = (title, hint, add) => AddSourceDialog.Show(this, title, hint, add);
         vm.RequestSettings = OpenSettingsDialog;

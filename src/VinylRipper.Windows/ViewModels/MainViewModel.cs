@@ -76,6 +76,12 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Aviso con un botón de acción (título, mensaje, tipo, texto del botón); true si se pulsa.</summary>
     public Func<string, string, MessageKind, string, bool>? AskAction { get; set; }
 
+    /// <summary>
+    /// Aviso con dos opciones (título, mensaje, tipo, acción principal, segunda opción): true con la
+    /// principal, false con la segunda, null si se cierra sin elegir.
+    /// </summary>
+    public Func<string, string, MessageKind, string, string, bool?>? AskChoice { get; set; }
+
     /// <summary>Abre el popup de la URL manual (nombre de la pista, descarga que lanza al aceptar).</summary>
     public Action<string, ManualUrlDownload>? AskManualUrl { get; set; }
 
@@ -884,8 +890,10 @@ public sealed partial class MainViewModel : ObservableObject
             var ffmpeg = FindFfmpegOrWarn();
             if (ffmpeg is null) return;
 
-            // 3. Carpeta de salida numerada.
-            var folder = OutputFolders.CreateNext(_services.OutputRoot);
+            // 3. Carpeta de salida: la de la última descarga si se quiere completar (se cortó a medias), o una nueva numerada.
+            var tracks = Selected.ToList();
+            var folder = await ChooseOutputFolderAsync(tracks);
+            if (folder is null) return;
             LastOutputFolder = folder;
             _services.Settings.LastOutputFolder = folder;
             _services.Save();
@@ -918,7 +926,9 @@ public sealed partial class MainViewModel : ObservableObject
             _markedFolder = folder;
             var startedAt = DateTime.Now;
             var clock = Stopwatch.StartNew();
-            var result = await rip.RipAsync(Selected.ToList(), folder, progress, cts.Token);
+            var result = await rip.RipAsync(tracks, folder, progress, cts.Token);
+            var alreadyThere = result.AlreadyThere;
+            var sameFile = result.SameFile;
             var downloaded = result.Downloaded;
             var recovered = result.RecoveredOnRetry;
             var withoutCover = result.ReleasesWithoutCover.ToList();
@@ -935,7 +945,7 @@ public sealed partial class MainViewModel : ObservableObject
                 if (result.Failures.Count > 0 || fallbacks.Count > 0 || logPath is not null)
                     logNote = WriteRipLog(new RipLogData(startedAt, clock.Elapsed, folder, downloaded, result.Failures, fallbacks), ref logPath);
 
-                var summary = BuildDownloadSummary(folder, downloaded, recovered, result.Failures, fallbacks.Count, withoutCover, logNote);
+                var summary = BuildDownloadSummary(folder, downloaded, alreadyThere, sameFile, recovered, result.Failures, fallbacks.Count, withoutCover, logNote);
                 if (result.Failures.Count == 0)
                 {
                     ShowMessage?.Invoke("Descarga terminada", summary, MessageKind.Success);
@@ -966,6 +976,37 @@ public sealed partial class MainViewModel : ObservableObject
             cts.Dispose();
             ApplyKnownYearsToShownList(); // lo leído de Discogs para las etiquetas ID3 trae el año
         }
+    }
+
+    /// <summary>
+    /// Si la carpeta de la última descarga ya tiene parte de las pistas seleccionadas (se cortó: un reinicio
+    /// de Windows, la app cerrada…), pregunta si continuarla bajando sólo las que faltan o empezar en una
+    /// carpeta nueva. Devuelve la carpeta elegida, o null si se cierra el aviso sin elegir.
+    /// </summary>
+    private async Task<string?> ChooseOutputFolderAsync(IReadOnlyList<TrackSelection> tracks)
+    {
+        var last = LastOutputFolder;
+        if (!string.IsNullOrEmpty(last) && Directory.Exists(last))
+        {
+            BusyText = "Comprobando la última descarga…";
+            var already = await Task.Run(() => RipService.CountAlreadyThere(tracks, last));
+            BusyText = null;
+            if (already == tracks.Count)
+            {
+                var again = $"Las {tracks.Count} pistas seleccionadas ya están en la carpeta de la última descarga:\n{last}\n\n" +
+                            "¿Bajarlas otra vez en una carpeta nueva?";
+                if (AskAction?.Invoke("Descargar", again, MessageKind.Info, "Carpeta nueva") != true) return null;
+            }
+            else if (already > 0)
+            {
+                var message = $"La carpeta de la última descarga ya tiene {already} de las {tracks.Count} pistas seleccionadas:\n{last}\n\n" +
+                              $"«Continuar» baja ahí sólo las {tracks.Count - already} que faltan.\n«Carpeta nueva» las baja todas otra vez.";
+                var choice = AskChoice?.Invoke("Continuar la descarga", message, MessageKind.Info, "Continuar", "Carpeta nueva");
+                if (choice is null) return null;
+                if (choice == true) return last;
+            }
+        }
+        return OutputFolders.CreateNext(_services.OutputRoot);
     }
 
     /// <param name="cookiesFromBrowser">Sesión de navegador para yt-dlp (<see cref="BrowserSession.Argument"/>); null = sin sesión.</param>
@@ -1143,10 +1184,15 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    private static string BuildDownloadSummary(string folder, int downloaded, int recovered,
+    private static string BuildDownloadSummary(string folder, int downloaded, int alreadyThere, int sameFile, int recovered,
         IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote)
     {
         var summary = $"{Plural(downloaded, "pista descargada", "pistas descargadas")} en\n{folder}";
+        if (alreadyThere > 0)
+            summary += $"\n\n{Plural(alreadyThere, "ya estaba de antes y no se ha vuelto a bajar", "ya estaban de antes y no se han vuelto a bajar")}.";
+        if (sameFile > 0)
+            summary += $"\n\n{Plural(sameFile, "es la misma pista en otra edición del disco", "son la misma pista en otra edición del disco")}: " +
+                       "se ha bajado una sola vez.";
         if (recovered > 0)
             summary += $"\n\n{Plural(recovered, "falló a la primera y salió bien", "fallaron a la primera y salieron bien")} al reintentarlo.";
         if (fallbacks > 0)

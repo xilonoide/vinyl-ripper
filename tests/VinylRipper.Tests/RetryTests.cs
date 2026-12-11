@@ -447,6 +447,48 @@ public sealed class RipServiceRetryTests : IDisposable
         Assert.True(File.Exists(output), $"ffmpeg no generó {output}");
         return output;
     }
+
+    [Fact]
+    public async Task Continuing_a_cut_download_only_fetches_the_missing_tracks()
+    {
+        var tracks = Tracks(("A1", "Pigs"), ("A2", "Dogs"), ("B1", "Sheep"));
+        var release = Path.Combine(_dir, "Pink Floyd - Animals (1977)");
+        Directory.CreateDirectory(release);
+        File.WriteAllText(Path.Combine(release, "Pink Floyd - Pigs.mp3"), "ya bajada");
+        Assert.Equal(1, RipService.CountAlreadyThere(tracks, _dir));
+        var downloader = new FakeDownloader { WriteSource = true };
+
+        var result = await Service(downloader).RipAsync(tracks, _dir);
+
+        Assert.Equal(2, result.Downloaded);
+        Assert.Equal(1, result.AlreadyThere);
+        Assert.Equal(0, downloader.CallsFor("Pink Floyd - Pigs"));
+        Assert.Equal("ya bajada", File.ReadAllText(Path.Combine(release, "Pink Floyd - Pigs.mp3")));
+        // El vídeo de Discogs sigue yendo a su pista aunque las de antes no se bajen.
+        Assert.Equal("https://www.youtube.com/watch?v=dogs", downloader.Calls.Single(c => c.FileName == "Pink Floyd - Dogs").Source);
+        Assert.Equal(3, RipService.CountAlreadyThere(tracks, _dir));
+    }
+
+    [Fact]
+    public async Task Two_editions_of_the_same_release_download_each_mp3_once()
+    {
+        var cd = Animals with { ReleaseId = 100, Format = "CD" };
+        var tracks = Tracks(("A1", "Pigs"), ("A2", "Dogs"))
+            .Concat([new TrackSelection(cd, new Track("1", "Pigs", null, null), 1, 2)]).ToList();
+        var downloader = new FakeDownloader { WriteSource = true };
+
+        var result = await Service(downloader).RipAsync(tracks, _dir);
+
+        Assert.Equal(2, result.Downloaded);
+        Assert.Equal(1, result.SameFile);
+        Assert.Equal(1, downloader.CallsFor("Pink Floyd - Pigs"));
+    }
+
+    [Fact]
+    public void Nothing_is_already_there_in_a_folder_that_does_not_exist()
+    {
+        Assert.Equal(0, RipService.CountAlreadyThere(Tracks(("A1", "Pigs")), Path.Combine(_dir, "no-existe")));
+    }
 }
 
 public class RipEtaTests

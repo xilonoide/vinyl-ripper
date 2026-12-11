@@ -47,6 +47,23 @@ public partial class DarkMessageBox : Window
         return box.ShowDialog() == true;
     }
 
+    /// <summary>Como <see cref="ShowWithAction"/>, con una segunda opción.</summary>
+    /// <returns>true con la acción, false con la segunda opción, null si se ha cerrado con la X o Esc.</returns>
+    public static bool? ShowWithChoice(Window? owner, string title, string message, MessageKind kind,
+        string actionText, string secondaryText)
+    {
+        var box = Create(owner, title, message, kind);
+        box.ActionButton.Content = actionText;
+        box.ActionButton.Visibility = Visibility.Visible;
+        box.ActionButton.IsDefault = true;
+        box.SecondaryButton.Content = secondaryText;
+        box.SecondaryButton.Visibility = Visibility.Visible;
+        box.ShowDialog();
+        return box._choice;
+    }
+
+    private bool? _choice;
+
     private static DarkMessageBox Create(Window? owner, string title, string message, MessageKind kind)
     {
         var box = new DarkMessageBox(title, message, kind);
@@ -57,5 +74,15 @@ public partial class DarkMessageBox : Window
         return box;
     }
 
-    private void ActionButton_Click(object sender, RoutedEventArgs e) => DialogResult = true;
+    private void ActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        _choice = true;
+        DialogResult = true;
+    }
+
+    private void SecondaryButton_Click(object sender, RoutedEventArgs e)
+    {
+        _choice = false;
+        DialogResult = true;
+    }
 }

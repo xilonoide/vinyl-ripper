@@ -78,8 +78,12 @@ public sealed record RipFallback(RipItem Item, string Source, IReadOnlyList<RipA
 /// <param name="ReleasesWithoutCover">Discos con alguna pista descargada que se ha quedado sin portada.</param>
 /// <param name="Fallbacks">Pistas descargadas, pero de una fuente alternativa.</param>
 /// <param name="RecoveredOnRetry">Pistas que fallaron a la primera y salieron bien al reintentarlas.</param>
+/// <param name="AlreadyThere">Pistas que no se han bajado porque su MP3 ya estaba (descarga anterior que se cortó).</param>
+/// <param name="SameFile">Pistas de otra edición del mismo disco que irían al mismo MP3 que otra de la selección:
+/// se baja una sola vez.</param>
 public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyList<RipFailure> Failures,
-    IReadOnlyList<string> ReleasesWithoutCover, IReadOnlyList<RipFallback> Fallbacks, int RecoveredOnRetry = 0);
+    IReadOnlyList<string> ReleasesWithoutCover, IReadOnlyList<RipFallback> Fallbacks, int RecoveredOnRetry = 0,
+    int AlreadyThere = 0, int SameFile = 0);
 
 /// <summary>
 /// Orquesta el ripeo de un conjunto de pistas: por cada disco implicado obtiene sus vídeos de Discogs
@@ -112,13 +116,17 @@ public sealed class RipService
         _retryPause = retryPause ?? TimeSpan.FromSeconds(3);
     }
 
-    /// <summary>Baja las pistas y, al final, reintenta una vez las que hayan fallado.</summary>
-    /// <param name="outputFolder">Carpeta ya creada (normalmente <see cref="OutputFolders.CreateNext"/>).</param>
+    /// <summary>
+    /// Baja las pistas y, al final, reintenta una vez las que hayan fallado. Las que ya tienen su MP3 en
+    /// <paramref name="outputFolder"/> (de una descarga anterior que se cortó) no se vuelven a bajar.
+    /// </summary>
+    /// <param name="outputFolder">Carpeta ya creada (normalmente <see cref="OutputFolders.CreateNext"/>) o la de
+    /// una descarga anterior que se quiere completar.</param>
     public async Task<RipResult> RipAsync(IReadOnlyList<TrackSelection> tracks, string outputFolder,
         IProgress<RipProgress>? progress = null, CancellationToken ct = default)
     {
         Directory.CreateDirectory(outputFolder);
-        var items = await PlanAsync(tracks, outputFolder, progress, ct);
+        var (items, skipped, sameFile) = await PlanAsync(tracks, outputFolder, progress, ct);
         var first = await DownloadAsync(items, RipPhase.Downloading, progress, ct);
 
         var result = first;
@@ -133,8 +141,17 @@ public sealed class RipService
 
         progress?.Report(new RipProgress(RipPhase.Done, items.Count, items.Count, string.Empty, [], 0));
         return new RipResult(outputFolder, result.Downloaded, result.Failures, result.WithoutCover, result.Fallbacks,
-            RecoveredOnRetry: first.Failures.Count - result.Failures.Count);
+            RecoveredOnRetry: first.Failures.Count - result.Failures.Count, AlreadyThere: skipped, SameFile: sameFile);
     }
+
+    /// <summary>
+    /// Cuántas de <paramref name="tracks"/> tienen ya su MP3 en <paramref name="outputFolder"/>: las que
+    /// <see cref="RipAsync"/> se saltaría al continuar ahí una descarga que se cortó.
+    /// </summary>
+    public static int CountAlreadyThere(IReadOnlyList<TrackSelection> tracks, string outputFolder) =>
+        Directory.Exists(outputFolder)
+            ? PlanNames(tracks, outputFolder).Sum(r => r.Tracks.Count(t => File.Exists(t.Mp3Path)))
+            : 0;
 
     /// <summary>Vuelve a intentar pistas que fallaron (p. ej. cuando el usuario pulsa "Reintentar").</summary>
     public async Task<RipResult> RetryAsync(IReadOnlyList<RipFailure> failures, string outputFolder,
@@ -171,20 +188,57 @@ public sealed class RipService
     /// <summary>Cómo ha ido una pista: de qué fuente salió (null si de ninguna) y qué falló por el camino.</summary>
     private sealed record Outcome(string? Source, IReadOnlyList<RipAttempt> Failed);
 
+    /// <summary>Un disco de la selección, con su carpeta y el nombre del MP3 de cada pista elegida.</summary>
+    private sealed record PlannedRelease(ReleaseSummary Release, string Name, string Directory, IReadOnlyList<PlannedTrack> Tracks);
+
+    private sealed record PlannedTrack(TrackSelection Selection, string FileName, string Mp3Path);
+
+    /// <summary>
+    /// Carpeta y nombres de cada disco. Sólo dependen de la selección (no de Discogs), así que con la misma
+    /// selección salen los mismos y se puede saber qué pistas de una descarga anterior ya están bajadas.
+    /// </summary>
+    private static IEnumerable<PlannedRelease> PlanNames(IReadOnlyList<TrackSelection> tracks, string outputFolder)
+    {
+        foreach (var group in tracks.GroupBy(t => t.Release.ReleaseId))
+        {
+            var release = group.First().Release;
+            var name = BuildReleaseFolderName(release);
+            var directory = Path.Combine(outputFolder, name);
+            var ordered = group.OrderBy(t => t.Index).ToList();
+            var fileNames = BuildTrackFileNames(release.Artist, ordered.Select(t => t.Track).ToList());
+            yield return new PlannedRelease(release, name, directory,
+                ordered.Select((t, i) => new PlannedTrack(t, fileNames[i], Path.Combine(directory, fileNames[i] + ".mp3"))).ToList());
+        }
+    }
+
     /// <summary>
     /// Decide, disco a disco, la fuente, la carpeta y el nombre de cada pista. Los vídeos de Discogs son la
     /// mejor fuente (si no hay, se busca en YouTube); la misma respuesta trae la portada a tamaño completo.
+    /// Las pistas cuyo MP3 ya existe se cuentan aparte y no se planifican; un disco que ya está entero ni
+    /// se pide a Discogs. Varias ediciones del mismo disco (CD, casete, reedición…) van a la misma carpeta
+    /// con los mismos nombres: cada MP3 se baja una sola vez, con la primera que lo pide.
     /// </summary>
-    private async Task<List<RipItem>> PlanAsync(IReadOnlyList<TrackSelection> tracks, string outputFolder,
-        IProgress<RipProgress>? progress, CancellationToken ct)
+    private async Task<(List<RipItem> Items, int Skipped, int SameFile)> PlanAsync(IReadOnlyList<TrackSelection> tracks,
+        string outputFolder, IProgress<RipProgress>? progress, CancellationToken ct)
     {
         var items = new List<RipItem>(tracks.Count);
-        foreach (var group in tracks.GroupBy(t => t.Release.ReleaseId))
+        var skipped = 0;
+        var sameFile = 0;
+        var plannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var planned in PlanNames(tracks, outputFolder))
         {
             ct.ThrowIfCancellationRequested();
-            var release = group.First().Release;
-            var releaseName = BuildReleaseFolderName(release);
-            progress?.Report(new RipProgress(RipPhase.Resolving, items.Count, tracks.Count, releaseName, [], 0));
+            var pending = new List<bool>(planned.Tracks.Count);
+            foreach (var track in planned.Tracks)
+            {
+                if (File.Exists(track.Mp3Path)) { skipped++; pending.Add(false); }
+                else if (!plannedPaths.Add(track.Mp3Path)) { sameFile++; pending.Add(false); }
+                else pending.Add(true);
+            }
+            if (!pending.Contains(true)) continue;
+
+            var release = planned.Release;
+            progress?.Report(new RipProgress(RipPhase.Resolving, items.Count + skipped + sameFile, tracks.Count, planned.Name, [], 0));
 
             IReadOnlyList<Video> videos = [];
             var coverUrl = release.Thumb; // si Discogs no responde, vale la miniatura de la lista
@@ -200,19 +254,20 @@ public sealed class RipService
             }
             catch (DiscogsException) { /* seguimos con búsqueda */ }
 
-            var ordered = group.OrderBy(t => t.Index).ToList();
-            var fileNames = BuildTrackFileNames(release.Artist, ordered.Select(t => t.Track).ToList());
+            // Se emparejan todas, también las ya bajadas, para que cada vídeo vaya a la misma pista que la otra vez.
             var usedVideos = new HashSet<string>();
-            for (var i = 0; i < ordered.Count; i++)
+            for (var i = 0; i < planned.Tracks.Count; i++)
             {
-                var (source, video) = TrackMatcher.ResolveSource(release.Artist, ordered[i].Track, videos, usedVideos);
+                var track = planned.Tracks[i];
+                var (source, video) = TrackMatcher.ResolveSource(release.Artist, track.Selection.Track, videos, usedVideos);
                 if (video is not null) usedVideos.Add(video.Uri);
-                var alternatives = TrackMatcher.SearchSources(release.Artist, ordered[i].Track).Where(s => s != source).ToList();
-                items.Add(new RipItem(ordered[i], releaseName, Path.Combine(outputFolder, releaseName), fileNames[i],
+                if (!pending[i]) continue;
+                var alternatives = TrackMatcher.SearchSources(release.Artist, track.Selection.Track).Where(s => s != source).ToList();
+                items.Add(new RipItem(track.Selection, planned.Name, planned.Directory, track.FileName,
                     source, alternatives, coverUrl, details));
             }
         }
-        return items;
+        return (items, skipped, sameFile);
     }
 
     /// <summary>
