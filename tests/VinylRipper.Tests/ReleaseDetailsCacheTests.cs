@@ -116,7 +116,7 @@ public sealed class ReleaseDetailsCacheTests : IDisposable
     [Theory]
     [InlineData("{ esto no es json")]
     [InlineData("""{ "version": 0, "fetchedUtc": "2026-01-01T00:00:00Z", "release": { "releaseId": 99, "artist": "x", "title": "x", "tracks": [], "videos": [] } }""")]
-    [InlineData("""{ "version": 1, "fetchedUtc": "2026-01-01T00:00:00Z", "release": { "releaseId": 12345, "artist": "x", "title": "x", "tracks": [], "videos": [] } }""")]
+    [InlineData("""{ "version": 2, "fetchedUtc": "2026-01-01T00:00:00Z", "release": { "releaseId": 12345, "artist": "x", "title": "x", "tracks": [], "videos": [] } }""")]
     [InlineData("")]
     public async Task Broken_old_or_mismatched_files_are_fetched_again_and_overwritten(string content)
     {
@@ -138,7 +138,7 @@ public sealed class ReleaseDetailsCacheTests : IDisposable
     {
         Directory.CreateDirectory(_dir);
         File.WriteAllText(Path.Combine(_dir, "7.json"),
-            """{ "version": 1, "fetchedUtc": "2026-01-01T00:00:00Z", "release": { "releaseId": 7, "artist": "a", "title": "t", "tracks": null, "videos": null } }""");
+            """{ "version": 2, "fetchedUtc": "2026-01-01T00:00:00Z", "release": { "releaseId": 7, "artist": "a", "title": "t", "tracks": null, "videos": null } }""");
 
         Assert.True(new ReleaseDetailsCache(_dir).TryGet(7, out var details));
         Assert.Empty(details.Tracks);

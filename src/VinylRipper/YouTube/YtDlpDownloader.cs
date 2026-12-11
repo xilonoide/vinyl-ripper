@@ -136,13 +136,15 @@ public sealed class YtDlpDownloader : IAudioDownloader
         throw new YtDlpException(message) { ExitCode = 0, Output = output };
     }
 
-    /// <summary>Argumentos para el MP3 final: calidad configurable y metadatos de YouTube.</summary>
+    /// <summary>
+    /// Argumentos para el MP3 final, con la calidad configurada. Sin los metadatos del vídeo (título, canal,
+    /// fecha de subida…): las etiquetas ID3 se escriben después con los datos de Discogs (<c>CoverArtEmbedder</c>).
+    /// </summary>
     internal IEnumerable<string> BuildArguments(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension) =>
     [
         "--extract-audio",
         "--audio-format", "mp3",
         "--audio-quality", Math.Clamp(_options.AudioQuality, 0, 9).ToString(),
-        "--embed-metadata",
         .. CommonArguments(urlOrSearch, outputDirectory, fileNameWithoutExtension),
     ];
 

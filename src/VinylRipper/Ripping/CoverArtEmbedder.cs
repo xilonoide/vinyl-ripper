@@ -9,10 +9,11 @@ public sealed class CoverArtException : Exception
 }
 
 /// <summary>
-/// Incrusta una portada en un MP3 ya generado usando ffmpeg (el mismo que usa yt-dlp para convertir).
-/// El audio se copia tal cual, sin recodificar; se conservan las etiquetas que ya tuviera el archivo y
-/// la imagen entra como frame <c>APIC</c> de tipo "Cover (front)". La etiqueta se escribe en ID3v2.3,
-/// la versión que entienden todos los reproductores y el Explorador de Windows.
+/// Incrusta la portada y las etiquetas ID3 en un MP3 ya generado usando ffmpeg (el mismo que usa yt-dlp
+/// para convertir). El audio se copia tal cual, sin recodificar. La imagen entra como frame <c>APIC</c> de
+/// tipo "Cover (front)". Con <see cref="Mp3Tags"/> las etiquetas que traía el archivo se sustituyen por
+/// esas; sin ellas, se conservan. Se escribe en ID3v2.3, la versión que entienden todos los reproductores
+/// y el Explorador de Windows.
 /// </summary>
 /// <param name="ffmpegPath">Ruta al ejecutable de ffmpeg.</param>
 /// <param name="tempDirectory">Dónde dejar el MP3 intermedio y las portadas descargadas.</param>
@@ -33,8 +34,16 @@ public sealed class CoverArtEmbedder(string ffmpegPath, string tempDirectory)
     }
 
     /// <summary>Sustituye <paramref name="mp3Path"/> por una copia con la portada incrustada.</summary>
-    public async Task EmbedAsync(string mp3Path, string coverPath, CancellationToken ct = default)
+    public Task EmbedAsync(string mp3Path, string coverPath, CancellationToken ct = default) =>
+        EmbedAsync(mp3Path, coverPath, null, ct);
+
+    /// <summary>
+    /// Sustituye <paramref name="mp3Path"/> por una copia con la portada (si hay) y las etiquetas (si hay).
+    /// Sin ninguna de las dos no hace nada.
+    /// </summary>
+    public async Task EmbedAsync(string mp3Path, string? coverPath, Mp3Tags? tags, CancellationToken ct = default)
     {
+        if (coverPath is null && tags is null) return;
         Directory.CreateDirectory(TempDirectory);
         var tempOutput = Path.Combine(TempDirectory, $"cover-{Guid.NewGuid():N}.mp3");
 
@@ -48,7 +57,7 @@ public sealed class CoverArtEmbedder(string ffmpegPath, string tempDirectory)
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var arg in BuildArguments(mp3Path, coverPath, tempOutput))
+        foreach (var arg in BuildArguments(mp3Path, coverPath, tempOutput, tags))
             psi.ArgumentList.Add(arg);
 
         using var process = new Process { StartInfo = psi };
@@ -85,7 +94,8 @@ public sealed class CoverArtEmbedder(string ffmpegPath, string tempDirectory)
                 string output;
                 lock (log) output = log.ToString();
                 var last = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault();
-                throw new CoverArtException("ffmpeg no pudo incrustar la portada" + (last is null ? "." : ": " + last));
+                var what = coverPath is null ? "escribir las etiquetas" : "incrustar la portada";
+                throw new CoverArtException($"ffmpeg no pudo {what}" + (last is null ? "." : ": " + last));
             }
 
             File.Move(tempOutput, mp3Path, overwrite: true);
@@ -96,29 +106,41 @@ public sealed class CoverArtEmbedder(string ffmpegPath, string tempDirectory)
         }
     }
 
-    internal static IEnumerable<string> BuildArguments(string mp3Path, string coverPath, string outputPath)
+    internal static IEnumerable<string> BuildArguments(string mp3Path, string? coverPath, string outputPath, Mp3Tags? tags = null)
     {
         yield return "-hide_banner";
         yield return "-nostdin";
         yield return "-loglevel"; yield return "error";
         yield return "-y";
         yield return "-i"; yield return mp3Path;
-        yield return "-i"; yield return coverPath;
+        if (coverPath is not null) { yield return "-i"; yield return coverPath; }
         // Sólo el audio del MP3 (si ya traía una imagen, se sustituye) y la portada nueva.
         yield return "-map"; yield return "0:a";
-        yield return "-map"; yield return "1:v";
+        if (coverPath is not null) { yield return "-map"; yield return "1:v"; }
         yield return "-c:a"; yield return "copy";
-        // JPEG y PNG van tal cual; cualquier otro formato se convierte a JPEG, que es lo que admite ID3.
-        var ext = Path.GetExtension(coverPath);
-        var copyImage = ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
-                        ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
-                        ext.Equals(".png", StringComparison.OrdinalIgnoreCase);
-        yield return "-c:v"; yield return copyImage ? "copy" : "mjpeg";
-        yield return "-map_metadata"; yield return "0";
+        if (coverPath is not null)
+        {
+            // JPEG y PNG van tal cual; cualquier otro formato se convierte a JPEG, que es lo que admite ID3.
+            var ext = Path.GetExtension(coverPath);
+            var copyImage = ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                            ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                            ext.Equals(".png", StringComparison.OrdinalIgnoreCase);
+            yield return "-c:v"; yield return copyImage ? "copy" : "mjpeg";
+        }
+
+        // Con etiquetas de Discogs, las que trajera el archivo se descartan; sin ellas, se conservan.
+        yield return "-map_metadata"; yield return tags is null ? "0" : "-1";
+        foreach (var pair in tags?.ToFfmpegMetadata() ?? [])
+        {
+            yield return "-metadata"; yield return pair;
+        }
         yield return "-id3v2_version"; yield return "3";
-        yield return "-metadata:s:v"; yield return "title=Album cover";
-        yield return "-metadata:s:v"; yield return "comment=Cover (front)";
-        yield return "-disposition:v"; yield return "attached_pic";
+        if (coverPath is not null)
+        {
+            yield return "-metadata:s:v"; yield return "title=Album cover";
+            yield return "-metadata:s:v"; yield return "comment=Cover (front)";
+            yield return "-disposition:v"; yield return "attached_pic";
+        }
         yield return "-f"; yield return "mp3";
         yield return outputPath;
     }

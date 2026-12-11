@@ -39,7 +39,8 @@ public sealed record Video(string Uri, string Title, int? DurationSeconds);
 
 /// <summary>
 /// Detalle de un disco: tracklist, vídeos asociados en Discogs y la URL de su portada a tamaño
-/// completo (la imagen <c>primary</c>, o la primera si no hay ninguna marcada como principal).
+/// completo (la imagen <c>primary</c>, o la primera si no hay ninguna marcada como principal). El sello,
+/// el número de catálogo y los estilos (o, si no hay, los géneros) van a las etiquetas ID3 del MP3.
 /// </summary>
 public sealed record ReleaseDetails(
     long ReleaseId,
@@ -48,7 +49,10 @@ public sealed record ReleaseDetails(
     int? Year,
     IReadOnlyList<Track> Tracks,
     IReadOnlyList<Video> Videos,
-    string? CoverUrl = null);
+    string? CoverUrl = null,
+    string? Label = null,
+    string? CatalogNumber = null,
+    IReadOnlyList<string>? Styles = null);
 
 /// <summary>
 /// Una pista concreta de un disco, elegida para descargar. <paramref name="Index"/> es su posición

@@ -12,8 +12,11 @@ namespace VinylRipper.Discogs;
 /// </summary>
 public sealed class ReleaseDetailsCache
 {
-    /// <summary>Sube si cambia <see cref="ReleaseDetails"/> y lo guardado deja de valer.</summary>
-    internal const int FormatVersion = 1;
+    /// <summary>
+    /// Sube si cambia <see cref="ReleaseDetails"/> y lo guardado deja de valer. 2: sello, catálogo y estilos
+    /// (para las etiquetas ID3); lo de la versión 1 se vuelve a pedir cuando haga falta.
+    /// </summary>
+    internal const int FormatVersion = 2;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

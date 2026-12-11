@@ -43,8 +43,12 @@ public sealed record RipItem(
     string FileName,
     string Source,
     IReadOnlyList<string> Alternatives,
-    string? CoverUrl)
+    string? CoverUrl,
+    ReleaseDetails? Details = null)
 {
+    /// <summary>Las etiquetas ID3 de la pista, con los datos de Discogs.</summary>
+    public Mp3Tags Tags => Mp3Tags.From(Selection, Details);
+
     public IEnumerable<string> Sources => Alternatives.Prepend(Source);
 }
 
@@ -82,7 +86,7 @@ public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyLis
 /// (de la <see cref="ReleaseDetailsCache"/> si ya se pidieron), empareja cada pista con uno (o recurre a
 /// una búsqueda en YouTube) y la baja a MP3 en <c>&lt;salida&gt;/Artista - Título (Año)/Artista - Canción.mp3</c>.
 /// Si hay <see cref="CoverArtEmbedder"/>, a cada MP3 recién generado se le incrusta la portada del disco
-/// en Discogs (la misma en todas sus pistas).
+/// en Discogs (la misma en todas sus pistas) y se le ponen las etiquetas ID3 de Discogs (<see cref="Mp3Tags"/>).
 /// <para>
 /// Las pistas que fallan no interrumpen nada: al terminar se reintentan una vez (un error de YouTube o de
 /// red suele ser pasajero) y las que sigan fallando se devuelven juntas en <see cref="RipResult.Failures"/>.
@@ -184,10 +188,11 @@ public sealed class RipService
 
             IReadOnlyList<Video> videos = [];
             var coverUrl = release.Thumb; // si Discogs no responde, vale la miniatura de la lista
+            ReleaseDetails? details = null;
             try
             {
                 var id = release.ReleaseId;
-                var details = _releases is null
+                details = _releases is null
                     ? await _discogs.GetReleaseAsync(id, ct)
                     : await _releases.GetOrFetchAsync(id, fetchCt => _discogs.GetReleaseAsync(id, fetchCt), ct);
                 videos = details.Videos;
@@ -204,7 +209,7 @@ public sealed class RipService
                 if (video is not null) usedVideos.Add(video.Uri);
                 var alternatives = TrackMatcher.SearchSources(release.Artist, ordered[i].Track).Where(s => s != source).ToList();
                 items.Add(new RipItem(ordered[i], releaseName, Path.Combine(outputFolder, releaseName), fileNames[i],
-                    source, alternatives, coverUrl));
+                    source, alternatives, coverUrl, details));
             }
         }
         return items;
@@ -294,16 +299,19 @@ public sealed class RipService
             }
             if (mp3 is null) return new Outcome(null, attempts);
 
-            // La portada no es imprescindible: si no se puede incrustar, el MP3 se queda tal cual.
+            // Portada y etiquetas de Discogs. No son imprescindibles: si la portada no entra, se prueba sólo con
+            // las etiquetas; y si tampoco, el MP3 se queda tal cual.
             if (_covers is not null)
             {
                 if (coverPath is null) cover.Missing = true;
-                else
+                try { await _covers.EmbedAsync(mp3, coverPath, item.Tags, ct); }
+                catch (Exception ex) when (ex is CoverArtException or IOException or UnauthorizedAccessException)
                 {
-                    try { await _covers.EmbedAsync(mp3, coverPath, ct); }
-                    catch (Exception ex) when (ex is CoverArtException or IOException or UnauthorizedAccessException)
+                    if (coverPath is not null)
                     {
                         cover.Missing = true;
+                        try { await _covers.EmbedAsync(mp3, null, item.Tags, ct); }
+                        catch (Exception again) when (again is CoverArtException or IOException or UnauthorizedAccessException) { }
                     }
                 }
             }

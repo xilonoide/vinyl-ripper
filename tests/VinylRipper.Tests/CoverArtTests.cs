@@ -155,6 +155,47 @@ public class CoverArtEmbedderTests
         Assert.Equal(@"C:\a\Dogs.mp3", args[args.IndexOf("-i") + 1]);
     }
 
+    [Fact]
+    public void With_tags_the_old_metadata_is_dropped_and_each_tag_is_set()
+    {
+        var tags = new Mp3Tags("Dogs", "Pink Floyd", "Animals", "Pink Floyd", 1977, 2, 5, "Harvest", "SHVL 815", "Prog Rock");
+        var args = CoverArtEmbedder.BuildArguments("in.mp3", "c.jpg", "out.mp3", tags).ToList();
+
+        AssertPair(args, "-map_metadata", "-1");
+        var metadata = args.Select((a, i) => (a, i)).Where(x => x.a == "-metadata").Select(x => args[x.i + 1]).ToList();
+        Assert.Equal([
+            "title=Dogs", "artist=Pink Floyd", "album=Animals", "album_artist=Pink Floyd", "date=1977", "track=2/5",
+            "publisher=Harvest", "genre=Prog Rock", "CATALOGNUMBER=SHVL 815",
+        ], metadata);
+    }
+
+    [Fact]
+    public void Without_cover_only_the_audio_is_mapped()
+    {
+        var args = CoverArtEmbedder.BuildArguments("in.mp3", null, "out.mp3", new Mp3Tags("T", "A", "Al", "A", null, 1, 1)).ToList();
+
+        Assert.Single(args, a => a == "-i");
+        Assert.DoesNotContain("1:v", args);
+        Assert.DoesNotContain("-disposition:v", args);
+        Assert.DoesNotContain(args, a => a.StartsWith("date=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Tags_come_from_discogs_with_track_artist_first()
+    {
+        var release = new ReleaseSummary(9, "Various", "Rave Mission", null, "CD", null);
+        var track = new Track("A2", "Acperience", "Hardfloor", "5:00");
+        var details = new ReleaseDetails(9, "Various", "Rave Mission Volume VI", 1996, [], [], null, "Time Unlimited", "TU 1234", ["Hard Trance", "Acid"]);
+
+        var tags = Mp3Tags.From(new TrackSelection(release, track, 2, 20), details);
+
+        Assert.Equal(new Mp3Tags("Acperience", "Hardfloor", "Rave Mission Volume VI", "Various", 1996, 2, 20,
+            "Time Unlimited", "TU 1234", "Hard Trance; Acid"), tags);
+        // Sin artista propio en la pista, el del disco; sin detalle de Discogs, lo de la lista.
+        var plain = Mp3Tags.From(new TrackSelection(release with { Year = 1995 }, track with { Artist = null }, 1, 3), null);
+        Assert.Equal(("Various", "Rave Mission", 1995, (string?)null), (plain.Artist, plain.Album, plain.Year, plain.Label));
+    }
+
     [Theory]
     [InlineData(".png", "copy")]
     [InlineData(".JPEG", "copy")]
@@ -242,6 +283,45 @@ public class CoverArtEmbedderFfmpegTests : IDisposable
         Assert.True(Count(bytes, "Pink Floyd"u8) >= 1);              // TPE1 conservado
         Assert.True(bytes.Length > originalLength);
         Assert.Empty(Directory.GetFiles(temp));                      // sin intermedios
+    }
+
+    [Fact]
+    public async Task Discogs_tags_replace_the_ones_from_the_video()
+    {
+        if (_ffmpeg is null) return;
+        var mp3 = await MakeMp3Async("Acperience.mp3", title: "Hardfloor - Acperience (Official Video) HD", artist: "TranceClassicsChannel");
+        var cover = await MakeJpegAsync("cover.jpg");
+        var tags = new Mp3Tags("Acperience 1", "Hardfloor", "Acperience", "Hardfloor", 1992, 1, 3, "Harthouse", "HH 012", "Acid; Hard Trance");
+
+        await new CoverArtEmbedder(_ffmpeg, Path.Combine(_dir, "temp")).EmbedAsync(mp3, cover, tags);
+
+        var bytes = File.ReadAllBytes(mp3);
+        Assert.Equal(3, bytes[3]);                                    // ID3v2.3
+        Assert.Equal(1, Count(bytes, "APIC"u8));
+        Assert.Equal(0, Count(bytes, "TranceClassicsChannel"u8));     // lo del vídeo, fuera
+        Assert.Equal(0, Count(bytes, "Official Video"u8));
+        foreach (var frame in new[] { "TIT2", "TPE1", "TALB", "TPE2", "TYER", "TRCK", "TPUB", "TCON", "TXXX" })
+            Assert.True(Count(bytes, System.Text.Encoding.ASCII.GetBytes(frame)) >= 1, frame);
+        // ID3v2.3 guarda el texto no ASCII en UTF-16; éstos son ASCII y van tal cual.
+        Assert.True(Count(bytes, "Harthouse"u8) >= 1);
+        Assert.True(Count(bytes, "HH 012"u8) >= 1);
+        Assert.True(Count(bytes, "1/3"u8) >= 1);
+    }
+
+    [Fact]
+    public async Task Tags_are_written_even_without_cover()
+    {
+        if (_ffmpeg is null) return;
+        var mp3 = await MakeMp3Async("Dogs.mp3", title: "video title", artist: "canal");
+        var tags = new Mp3Tags("Dogs", "Pink Floyd", "Animals", "Pink Floyd", 1977, 2, 5);
+
+        await new CoverArtEmbedder(_ffmpeg, Path.Combine(_dir, "temp")).EmbedAsync(mp3, null, tags);
+
+        var bytes = File.ReadAllBytes(mp3);
+        Assert.Equal(0, Count(bytes, "APIC"u8));
+        Assert.Equal(0, Count(bytes, "canal"u8));
+        Assert.True(Count(bytes, "Animals"u8) >= 1);
+        Assert.True(Count(bytes, "2/5"u8) >= 1);
     }
 
     [Fact]

@@ -380,7 +380,37 @@ public sealed partial class DiscogsClient
             }
         }
 
-        return new ReleaseDetails(releaseId, artist, title, year, tracks, videos, ParseCoverUrl(root));
+        var (label, catno) = ParseLabel(root);
+        return new ReleaseDetails(releaseId, artist, title, year, tracks, videos, ParseCoverUrl(root), label, catno, ParseStyles(root));
+    }
+
+    /// <summary>El primer sello del disco y su número de catálogo ("none" en Discogs = sin número).</summary>
+    internal static (string? Label, string? CatalogNumber) ParseLabel(JsonElement release)
+    {
+        if (!release.TryGetProperty("labels", out var labels) || labels.ValueKind != JsonValueKind.Array)
+            return (null, null);
+        foreach (var l in labels.EnumerateArray())
+        {
+            var name = TryString(l, "name");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var catno = TryString(l, "catno")?.Trim();
+            if (string.IsNullOrEmpty(catno) || catno.Equals("none", StringComparison.OrdinalIgnoreCase)) catno = null;
+            return (CleanArtist(name), catno);
+        }
+        return (null, null);
+    }
+
+    /// <summary>Los estilos del disco ("Hard Trance", "Acid"…), que afinan más que los géneros; si no hay, los géneros.</summary>
+    internal static IReadOnlyList<string> ParseStyles(JsonElement release)
+    {
+        foreach (var name in new[] { "styles", "genres" })
+        {
+            if (!release.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
+            var values = arr.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String)
+                .Select(v => v.GetString()!.Trim()).Where(v => v.Length > 0).Distinct().ToList();
+            if (values.Count > 0) return values;
+        }
+        return [];
     }
 
     /// <summary>URL de la portada: la imagen <c>primary</c> y, si no hay, la primera de la lista.</summary>

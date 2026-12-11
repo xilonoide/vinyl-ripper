@@ -45,10 +45,12 @@ public class YtDlpDownloaderTests
         var args = downloader.BuildArguments("https://youtu.be/x", @"C:\out\Disco", "Dogs").ToList();
 
         Assert.Contains("--extract-audio", args);
+        Assert.DoesNotContain("--embed-metadata", args); // las etiquetas ID3 salen de Discogs, no del vídeo
         Assert.Equal("mp3", args[args.IndexOf("--audio-format") + 1]);
         Assert.Equal("3", args[args.IndexOf("--audio-quality") + 1]);
         Assert.Equal(@"C:\ffmpeg\bin\ffmpeg.exe", args[args.IndexOf("--ffmpeg-location") + 1]);
         Assert.Contains("--no-playlist", args);
+        Assert.Equal("1", args[args.IndexOf("--playlist-items") + 1]);
         Assert.Contains("--newline", args);
         Assert.Equal("https://youtu.be/x", args[^1]);
         Assert.Equal("--", args[^2]);

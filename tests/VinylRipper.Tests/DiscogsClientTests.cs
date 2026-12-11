@@ -74,6 +74,21 @@ public class DiscogsParsingTests
     }
 
     [Fact]
+    public void Label_catalog_and_styles_for_id3()
+    {
+        using var doc = JsonDocument.Parse("""
+            { "labels": [ { "name": "Time Unlimited (2)", "catno": "TU 012" }, { "name": "Otro", "catno": "X" } ],
+              "genres": ["Electronic"], "styles": ["Hard Trance", "Acid", "Hard Trance"] }
+            """);
+        Assert.Equal(("Time Unlimited", "TU 012"), DiscogsClient.ParseLabel(doc.RootElement));
+        Assert.Equal(["Hard Trance", "Acid"], DiscogsClient.ParseStyles(doc.RootElement));
+
+        using var bare = JsonDocument.Parse("""{ "labels": [ { "name": "White", "catno": "none" } ], "genres": ["Electronic"] }""");
+        Assert.Equal(("White", (string?)null), DiscogsClient.ParseLabel(bare.RootElement));
+        Assert.Equal(["Electronic"], DiscogsClient.ParseStyles(bare.RootElement));
+    }
+
+    [Fact]
     public void ListDescriptor_key_is_stable_per_kind_and_id()
     {
         Assert.Equal("CollectionFolder:123", new DiscogsListDescriptor(DiscogsListKind.CollectionFolder, 123, "Rock", 40).Key);
