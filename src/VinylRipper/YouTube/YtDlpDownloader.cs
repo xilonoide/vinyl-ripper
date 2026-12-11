@@ -40,10 +40,22 @@ public sealed class YtDlpDownloader : IAudioDownloader
         _options = options;
     }
 
-    /// <summary>Prefijo de las búsquedas: yt-dlp baja el primer resultado.</summary>
+    /// <summary>Prefijo de las búsquedas; al lanzar yt-dlp se cambia por <see cref="SearchCandidates"/> resultados.</summary>
     public const string SearchPrefix = "ytsearch1:";
 
-    /// <summary>Construye la URL de búsqueda que hace que yt-dlp descargue el primer resultado.</summary>
+    /// <summary>
+    /// Resultados que se miran en una búsqueda. Se baja sólo uno, el primero que pase <see cref="MatchFilter"/>:
+    /// si el primero es un directo, el siguiente.
+    /// </summary>
+    internal const int SearchCandidates = 5;
+
+    /// <summary>
+    /// Fuera los directos: una radio 24 h de YouTube ("… Radio Mix") no se acaba nunca, y yt-dlp la grabaría
+    /// con ffmpeg sin fin. Los que ya terminaron (<c>was_live</c>) son vídeos normales y sí valen.
+    /// </summary>
+    internal const string MatchFilter = "!is_live & live_status != is_upcoming";
+
+    /// <summary>Construye la URL de búsqueda en YouTube de <paramref name="query"/>.</summary>
     public static string SearchUrl(string query) =>
         SearchPrefix + string.Join(' ', query.Replace('"', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
@@ -131,7 +143,9 @@ public sealed class YtDlpDownloader : IAudioDownloader
         string output;
         lock (log) output = log.ToString();
 
-        if (process.ExitCode != 0)
+        // En una búsqueda yt-dlp acaba con código de error aunque haya bajado la pista: 101 al llegar a
+        // --max-downloads, 1 si falló algún resultado anterior. El MP3 final sólo aparece cuando está completo.
+        if (process.ExitCode != 0 && !File.Exists(expected))
             throw new YtDlpException(SummarizeError(output)) { ExitCode = process.ExitCode, Output = output };
 
         if (File.Exists(expected)) return expected;
@@ -140,7 +154,9 @@ public sealed class YtDlpDownloader : IAudioDownloader
         // Una búsqueda sin resultados no es un error para yt-dlp: termina bien, pero sin archivo.
         var message = output.Contains("Downloading 0 items", StringComparison.Ordinal)
             ? "YouTube no ha encontrado ningún vídeo con esa búsqueda."
-            : $"yt-dlp terminó sin generar {expectedFileName}.";
+            : output.Contains("does not pass filter", StringComparison.Ordinal)
+                ? "Sólo hay emisiones en directo, que no se pueden bajar (no terminan nunca)."
+                : $"yt-dlp terminó sin generar {expectedFileName}.";
         throw new YtDlpException(message) { ExitCode = 0, Output = output };
     }
 
@@ -168,10 +184,21 @@ public sealed class YtDlpDownloader : IAudioDownloader
     /// <summary>Lo que comparten la descarga y la escucha: salida, rutas, ffmpeg y, al final, la fuente.</summary>
     private IEnumerable<string> CommonArguments(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension)
     {
+        var search = urlOrSearch.StartsWith(SearchPrefix, StringComparison.Ordinal);
         yield return "--no-playlist";
-        // Si la URL es un álbum o una lista (Bandcamp, un set de SoundCloud…), sólo la primera: todas
-        // irían al mismo nombre de archivo.
-        yield return "--playlist-items"; yield return "1";
+        if (search)
+        {
+            // Varios resultados, pero sólo se baja el primero que no sea un directo.
+            urlOrSearch = $"ytsearch{SearchCandidates}:" + urlOrSearch[SearchPrefix.Length..];
+            yield return "--max-downloads"; yield return "1";
+        }
+        else
+        {
+            // Si la URL es un álbum o una lista (Bandcamp, un set de SoundCloud…), sólo la primera: todas
+            // irían al mismo nombre de archivo.
+            yield return "--playlist-items"; yield return "1";
+        }
+        yield return "--match-filter"; yield return MatchFilter;
         yield return "--newline";
         yield return "--no-colors";
         yield return "--no-mtime";

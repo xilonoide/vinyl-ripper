@@ -53,7 +53,8 @@ public sealed record RipItem(
 }
 
 /// <summary>Una fuente que se probó para una pista y por qué no salió.</summary>
-public sealed record RipAttempt(string Source, string Error);
+/// <param name="TimedOut">Se cortó por tardar más de lo que se deja a una pista (<see cref="RipService.DefaultTrackTimeout"/>).</param>
+public sealed record RipAttempt(string Source, string Error, bool TimedOut = false);
 
 /// <param name="Attempts">Fuentes probadas en el último intento, por orden, con su error.</param>
 public sealed record RipFailure(RipItem Item, IReadOnlyList<RipAttempt> Attempts)
@@ -63,6 +64,9 @@ public sealed record RipFailure(RipItem Item, IReadOnlyList<RipAttempt> Attempts
 
     /// <summary>El motivo; si se probaron varias fuentes y fallaron de forma distinta, todos.</summary>
     public string Error => string.Join(" · ", Attempts.Select(a => a.Error).Distinct());
+
+    /// <summary>Se saltó por tardar demasiado: no se reintenta sola, sólo si el usuario lo pide.</summary>
+    public bool TimedOut => Attempts.Any(a => a.TimedOut);
 }
 
 /// <summary>
@@ -103,17 +107,26 @@ public sealed class RipService
     private readonly CoverArtEmbedder? _covers;
     private readonly ReleaseDetailsCache? _releases;
     private readonly TimeSpan _retryPause;
+    private readonly TimeSpan _trackTimeout;
+
+    /// <summary>
+    /// Lo más que puede tardar en bajarse una pista, contando todas sus fuentes. Una canción normal tarda
+    /// segundos; si pasa de aquí algo va mal (un directo que no acaba, una descarga atascada) y se salta.
+    /// </summary>
+    public static readonly TimeSpan DefaultTrackTimeout = TimeSpan.FromMinutes(5);
 
     /// <param name="releases">Si se indica, el detalle de los discos ya pedidos no se vuelve a pedir a la API.</param>
     /// <param name="retryPause">Espera antes de reintentar las pistas que fallaron (3 s si no se indica).</param>
+    /// <param name="trackTimeout">Lo más que puede tardar una pista (<see cref="DefaultTrackTimeout"/> si no se indica).</param>
     public RipService(DiscogsClient discogs, IAudioDownloader downloader, CoverArtEmbedder? covers = null,
-        ReleaseDetailsCache? releases = null, TimeSpan? retryPause = null)
+        ReleaseDetailsCache? releases = null, TimeSpan? retryPause = null, TimeSpan? trackTimeout = null)
     {
         _discogs = discogs;
         _downloader = downloader;
         _covers = covers;
         _releases = releases;
         _retryPause = retryPause ?? TimeSpan.FromSeconds(3);
+        _trackTimeout = trackTimeout ?? DefaultTrackTimeout;
     }
 
     /// <summary>
@@ -129,13 +142,17 @@ public sealed class RipService
         var (items, skipped, sameFile) = await PlanAsync(tracks, outputFolder, progress, ct);
         var first = await DownloadAsync(items, RipPhase.Downloading, progress, ct);
 
+        // Las que se saltaron por tardar demasiado no se reintentan solas: volverían a tenerlo todo parado.
         var result = first;
-        if (first.Failures.Count > 0)
+        var toRetry = first.Failures.Where(f => !f.TimedOut).ToList();
+        if (toRetry.Count > 0)
         {
-            progress?.Report(new RipProgress(RipPhase.Retrying, 0, first.Failures.Count, string.Empty, [], 0));
+            progress?.Report(new RipProgress(RipPhase.Retrying, 0, toRetry.Count, string.Empty, [], 0));
             await Task.Delay(_retryPause, ct);
-            var retry = await DownloadAsync(first.Failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
-            result = new Pass(first.Downloaded + retry.Downloaded, retry.Failures,
+            var retry = await DownloadAsync(toRetry.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
+            var order = items.Select((item, index) => (item, index)).ToDictionary(x => x.item, x => x.index);
+            var failures = first.Failures.Where(f => f.TimedOut).Concat(retry.Failures).OrderBy(f => order[f.Item]).ToList();
+            result = new Pass(first.Downloaded + retry.Downloaded, failures,
                 first.WithoutCover.Union(retry.WithoutCover).ToList(), [.. first.Fallbacks, .. retry.Fallbacks]);
         }
 
@@ -338,11 +355,13 @@ public sealed class RipService
 
             string? mp3 = null, used = null;
             var attempts = new List<RipAttempt>();
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(_trackTimeout);
             foreach (var source in item.Sources)
             {
                 try
                 {
-                    mp3 = await _downloader.DownloadMp3Async(source, item.ReleaseDirectory, item.FileName, trackProgress, ct);
+                    mp3 = await _downloader.DownloadMp3Async(source, item.ReleaseDirectory, item.FileName, trackProgress, limit.Token);
                     used = source;
                     break;
                 }
@@ -350,6 +369,12 @@ public sealed class RipService
                 {
                     attempts.Add(new RipAttempt(source, ex.Message));
                     if (IsPassingError(ex.Message)) break;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Ha vencido el plazo de la pista, no lo ha cancelado el usuario: se salta y se sigue con las demás.
+                    attempts.Add(new RipAttempt(source, TimeoutMessage(_trackTimeout), TimedOut: true));
+                    break;
                 }
             }
             if (mp3 is null) return new Outcome(null, attempts);
@@ -378,6 +403,9 @@ public sealed class RipService
             cover.TrackDone();
         }
     }
+
+    internal static string TimeoutMessage(TimeSpan limit) =>
+        $"Se ha saltado: llevaba más de {(limit.TotalMinutes >= 1 ? $"{limit.TotalMinutes:0.#} min" : $"{limit.TotalSeconds:0.#} s")} bajándose.";
 
     /// <summary>
     /// Errores de yt-dlp que suelen arreglarse solos (YouTube limitando, la red, un fallo del servidor):

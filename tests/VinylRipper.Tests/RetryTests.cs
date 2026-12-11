@@ -101,6 +101,8 @@ public sealed class RipServiceRetryTests : IDisposable
         public Action<string>? OnDownload { get; init; }
         /// <summary>Sin <see cref="Mp3Template"/>, deja un "MP3" cuyo contenido es la fuente de la que salió.</summary>
         public bool WriteSource { get; init; }
+        /// <summary>Pistas cuya descarga no acaba nunca (un directo de YouTube): sólo para si se cancela.</summary>
+        public HashSet<string> Hanging { get; } = [];
 
         public async Task<string> DownloadMp3Async(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension,
             IProgress<YtDlpProgress>? progress = null, CancellationToken ct = default)
@@ -121,6 +123,7 @@ public sealed class RipServiceRetryTests : IDisposable
             try
             {
                 OnDownload?.Invoke(fileNameWithoutExtension);
+                if (Hanging.Contains(fileNameWithoutExtension)) await Task.Delay(Timeout.Infinite, ct);
                 if (Duration > TimeSpan.Zero) await Task.Delay(Duration, ct);
                 if (fail) throw new YtDlpException("ERROR: HTTP Error 500: Internal Server Error");
 
@@ -159,14 +162,44 @@ public sealed class RipServiceRetryTests : IDisposable
     private static IReadOnlyList<TrackSelection> Tracks(params (string Position, string Title)[] tracks) =>
         tracks.Select((t, i) => new TrackSelection(Animals, new Track(t.Position, t.Title, null, null), i + 1, tracks.Length)).ToList();
 
-    private RipService Service(FakeDownloader downloader)
+    private RipService Service(FakeDownloader downloader, TimeSpan? trackTimeout = null)
     {
         // Detalle ya en caché (con el vídeo de "Dogs"): el ripeo no hace ninguna petición HTTP.
         var cache = new ReleaseDetailsCache(Path.Combine(_dir, "cache"));
         cache.Store(new ReleaseDetails(99, "Pink Floyd", "Animals", 1977, [],
             [new Video("https://www.youtube.com/watch?v=dogs", "Pink Floyd - Dogs", 1026)]));
         var discogs = new DiscogsClient(new HttpClient { BaseAddress = new Uri("http://127.0.0.1:9/") }, "tok");
-        return new RipService(discogs, downloader, covers: null, releases: cache, retryPause: TimeSpan.Zero);
+        return new RipService(discogs, downloader, covers: null, releases: cache, retryPause: TimeSpan.Zero, trackTimeout: trackTimeout);
+    }
+
+    [Fact]
+    public async Task A_track_that_takes_too_long_is_skipped_as_a_failure_and_not_retried_on_its_own()
+    {
+        var downloader = new FakeDownloader();
+        downloader.Hanging.Add("Pink Floyd - Dogs");
+
+        var result = await Service(downloader, TimeSpan.FromMilliseconds(200))
+            .RipAsync(Tracks(("A1", "Pigs"), ("A2", "Dogs"), ("B1", "Sheep")), _dir);
+
+        Assert.Equal(2, result.Downloaded);
+        var failure = Assert.Single(result.Failures);
+        Assert.Equal("Dogs", failure.Track);
+        Assert.True(failure.TimedOut);
+        Assert.Contains("Se ha saltado", failure.Error);
+        // Ni las alternativas ni el reintento automático: una sola llamada, la que se cortó.
+        Assert.Equal(1, downloader.CallsFor("Pink Floyd - Dogs"));
+        Assert.Equal(0, result.RecoveredOnRetry);
+    }
+
+    [Fact]
+    public async Task Cancelling_is_still_cancelling_not_a_timeout()
+    {
+        var downloader = new FakeDownloader();
+        downloader.Hanging.Add("Pink Floyd - Dogs");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Service(downloader).RipAsync(Tracks(("A2", "Dogs")), _dir, ct: cts.Token));
     }
 
     [Fact]

@@ -62,6 +62,33 @@ public class YtDlpDownloaderTests
     }
 
     [Fact]
+    public void Live_streams_are_never_downloaded()
+    {
+        var downloader = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null));
+        foreach (var args in new[]
+                 {
+                     downloader.BuildArguments("https://youtu.be/x", "out", "n").ToList(),
+                     downloader.BuildArguments("ytsearch1:Radio Mix", "out", "n").ToList(),
+                     downloader.BuildPreviewArguments("ytsearch1:Radio Mix", "out", "n").ToList(),
+                 })
+            Assert.Equal(YtDlpDownloader.MatchFilter, args[args.IndexOf("--match-filter") + 1]);
+    }
+
+    [Fact]
+    public void A_search_looks_past_the_first_result_but_downloads_only_one()
+    {
+        var downloader = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null));
+        var args = downloader.BuildArguments("ytsearch1:Pink Floyd Dogs", "out", "n").ToList();
+
+        Assert.Equal($"ytsearch{YtDlpDownloader.SearchCandidates}:Pink Floyd Dogs", args[^1]);
+        Assert.Equal("1", args[args.IndexOf("--max-downloads") + 1]);
+        Assert.DoesNotContain("--playlist-items", args); // con él sólo se miraría el primer resultado
+
+        var url = downloader.BuildArguments("https://youtu.be/x", "out", "n").ToList();
+        Assert.DoesNotContain("--max-downloads", url);
+    }
+
+    [Fact]
     public void BuildArguments_omits_ffmpeg_and_temp_when_not_configured_and_clamps_quality()
     {
         var downloader = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null, 42));
