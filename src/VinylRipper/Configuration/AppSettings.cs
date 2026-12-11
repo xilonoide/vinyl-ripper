@@ -29,8 +29,18 @@ public sealed class AppSettings
     /// <summary>Calidad de audio para yt-dlp (0 = mejor, 9 = peor).</summary>
     public int AudioQuality { get; set; } = 0;
 
-    /// <summary>Texto del filtro de la lista de discos.</summary>
+    /// <summary>Texto del filtro de la lista de discos (artista, título o formato).</summary>
     public string SearchFilter { get; set; } = string.Empty;
+
+    /// <summary>Filtro de discos por año: desde este año, incluido. Null = sin límite.</summary>
+    public int? YearFrom { get; set; }
+
+    /// <summary>Filtro de discos por año: hasta este año, incluido. Null = sin límite.</summary>
+    public int? YearTo { get; set; }
+
+    /// <summary>Orden de la lista de discos.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter<Discogs.ReleaseOrder>))]
+    public Discogs.ReleaseOrder ReleaseOrder { get; set; } = Discogs.ReleaseOrder.Original;
 
     /// <summary>Pistas acumuladas en la lista de seleccionados.</summary>
     public List<SavedTrack> SelectedTracks { get; set; } = [];

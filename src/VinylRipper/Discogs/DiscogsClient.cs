@@ -5,8 +5,11 @@ using System.Text.RegularExpressions;
 
 namespace VinylRipper.Discogs;
 
-/// <summary>Progreso de una carga paginada: página actual y total de páginas.</summary>
-public readonly record struct PageProgress(int Page, int Pages);
+/// <summary>
+/// Progreso de una carga paginada: página actual y total de páginas. En las listas cuenta elementos, y
+/// <paramref name="Detail"/> dice qué sello o artista de la lista se está cargando y por qué página va.
+/// </summary>
+public readonly record struct PageProgress(int Page, int Pages, string? Detail = null);
 
 /// <summary>
 /// Cliente mínimo de la API de Discogs autenticado con token personal.
@@ -27,6 +30,12 @@ public sealed partial class DiscogsClient
 
     /// <summary>Pausa antes del reintento n-ésimo tras un error del servidor: n × este valor.</summary>
     internal TimeSpan ServerErrorDelay { get; init; } = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>Discos ya cargados de cada sello y artista, y composición de cada lista; null = pedirlo siempre a la API.</summary>
+    public SourceCache? Sources { get; init; }
+
+    /// <summary>Ignora lo guardado en <see cref="Sources"/> y lo pide de nuevo (lo nuevo sí se guarda).</summary>
+    public bool RefreshSources { get; init; }
 
     internal static bool IsServerError(HttpStatusCode status) =>
         status is HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway
@@ -106,6 +115,7 @@ public sealed partial class DiscogsClient
             DiscogsListKind.Wantlist => GetWantlistAsync(progress, ct),
             DiscogsListKind.Inventory => GetInventoryAsync(progress, ct),
             DiscogsListKind.UserList => GetUserListAsync(list.Id, progress, ct),
+            DiscogsListKind.Label => GetLabelReleasesAsync(list.Id, progress, ct),
             _ => throw new ArgumentOutOfRangeException(nameof(list)),
         };
 
@@ -142,37 +152,189 @@ public sealed partial class DiscogsClient
         return all.DistinctBy(r => r.ReleaseId).ToList();
     }
 
+    /// <summary>
+    /// Discos de una lista. Si la lista tiene sellos o artistas, se cargan también todos sus discos (de
+    /// los artistas, sólo los suyos propios, no las recopilaciones en las que salen). Sin repetidos.
+    /// De qué está hecha la lista se guarda en <see cref="Sources"/>, igual que los discos de cada sello y artista.
+    /// </summary>
     private async Task<IReadOnlyList<ReleaseSummary>> GetUserListAsync(long listId, IProgress<PageProgress>? progress, CancellationToken ct)
+    {
+        IReadOnlyList<ListPart> parts;
+        if (RefreshSources || Sources?.TryGetList(listId, out parts!) != true)
+        {
+            parts = await GetListPartsAsync(listId, progress, ct);
+            if (Sources?.TryGetList(listId, out var old) == true) parts = SourceCache.KeepYears(parts, old);
+            Sources?.StoreList(listId, parts);
+        }
+
+        var result = new List<ReleaseSummary>();
+        var i = 0;
+        foreach (var part in parts)
+        {
+            ct.ThrowIfCancellationRequested();
+            var at = ++i;
+            if (part.Release is { } release)
+            {
+                result.Add(release);
+                continue;
+            }
+
+            // Lo que se carga de un sello o artista se nombra desde el principio e informa de sus páginas
+            // sin perder la posición en la lista.
+            progress?.Report(new PageProgress(at, parts.Count, part.Name));
+            var nested = progress is null ? null : new InlineProgress<PageProgress>(p =>
+                progress.Report(new PageProgress(at, parts.Count, p.Pages > 1 ? $"{part.Name}, página {p.Page} de {p.Pages}" : part.Name)));
+            result.AddRange(part.Kind == DiscographyKind.Label
+                ? await GetLabelReleasesAsync(part.Id, nested, ct)
+                : await GetArtistReleasesAsync(part.Id, nested, ct));
+        }
+        return result.DistinctBy(r => r.ReleaseId).ToList();
+    }
+
+    /// <summary>Los elementos de una lista, con cada master ya convertido en su edición principal.</summary>
+    private async Task<List<ListPart>> GetListPartsAsync(long listId, IProgress<PageProgress>? progress, CancellationToken ct)
     {
         using var doc = await GetJsonAsync($"lists/{listId}", ct);
         var items = doc.RootElement.GetProperty("items").EnumerateArray().ToList();
-        var result = new List<ReleaseSummary>();
+        var parts = new List<ListPart>();
         var i = 0;
         foreach (var item in items)
         {
             ct.ThrowIfCancellationRequested();
             progress?.Report(new PageProgress(++i, items.Count));
 
-            var type = TryString(item, "type");
             var id = item.GetProperty("id").GetInt64();
             var display = TryString(item, "display_title") ?? string.Empty;
-            var (artist, title) = SplitDisplayTitle(display);
             var thumb = TryString(item, "image_url");
-
-            switch (type)
+            switch (TryString(item, "type"))
             {
                 case "release":
-                    result.Add(new ReleaseSummary(id, artist, title, null, null, thumb));
+                {
+                    var (artist, title) = SplitDisplayTitle(display);
+                    parts.Add(new ListPart(null, id, display, new ReleaseSummary(id, artist, title, null, null, thumb)));
                     break;
+                }
                 case "master":
+                {
                     // Un master no se puede descargar directamente: usamos su edición principal.
-                    var mainRelease = await GetMasterMainReleaseAsync(id, ct);
-                    if (mainRelease is { } mr) result.Add(new ReleaseSummary(mr, artist, title, null, "Master", thumb));
+                    var (artist, title) = SplitDisplayTitle(display);
+                    if (await GetMasterMainReleaseAsync(id, ct) is { } mr)
+                        parts.Add(new ListPart(null, mr, display, new ReleaseSummary(mr, artist, title, null, "Master", thumb)));
                     break;
-                // artistas y sellos en listas: no son discos, se ignoran
+                }
+                case "label":
+                    parts.Add(new ListPart(DiscographyKind.Label, id, CleanArtist(display)));
+                    break;
+                case "artist":
+                    parts.Add(new ListPart(DiscographyKind.Artist, id, CleanArtist(display)));
+                    break;
             }
         }
-        return result;
+        return parts;
+    }
+
+    /// <summary>
+    /// Discos de un artista en los que es el artista principal (rol <c>Main</c>): las recopilaciones y
+    /// colaboraciones en las que sólo sale en alguna pista se dejan fuera. De un master se toma su edición principal.
+    /// </summary>
+    private Task<IReadOnlyList<ReleaseSummary>> GetArtistReleasesAsync(long artistId, IProgress<PageProgress>? progress, CancellationToken ct) =>
+        CachedDiscographyAsync(DiscographyKind.Artist, artistId, async () =>
+        {
+            var all = await GetAllPagesAsync($"artists/{artistId}/releases?sort=year&sort_order=asc", "releases", ParseArtistRelease, progress, ct);
+            return all.OfType<ReleaseSummary>().DistinctBy(r => r.ReleaseId).ToList();
+        });
+
+    /// <summary>Un elemento de <c>artists/{id}/releases</c>, o null si no es del artista (u otro master sin edición principal).</summary>
+    internal static ReleaseSummary? ParseArtistRelease(JsonElement e)
+    {
+        var role = TryString(e, "role");
+        if (role is not null && !string.Equals(role, "Main", StringComparison.OrdinalIgnoreCase)) return null;
+
+        long id;
+        string? format;
+        if (TryString(e, "type") == "master")
+        {
+            if (!e.TryGetProperty("main_release", out var mr) || mr.ValueKind != JsonValueKind.Number) return null;
+            id = mr.GetInt64();
+            format = "Master";
+        }
+        else
+        {
+            id = e.GetProperty("id").GetInt64();
+            format = TryString(e, "format");
+        }
+
+        return new ReleaseSummary(
+            id,
+            CleanArtist(TryString(e, "artist") ?? string.Empty),
+            TryString(e, "title") ?? string.Empty,
+            TryInt(e, "year") is { } y and > 0 ? y : null,
+            format,
+            TryString(e, "thumb"));
+    }
+
+    /// <summary>IProgress que reenvía en el acto, sin pasar por el SynchronizationContext (eso ya lo hace el de fuera).</summary>
+    private sealed class InlineProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
+    }
+
+    private Task<IReadOnlyList<ReleaseSummary>> GetLabelReleasesAsync(long labelId, IProgress<PageProgress>? progress, CancellationToken ct) =>
+        CachedDiscographyAsync(DiscographyKind.Label, labelId, async () =>
+        {
+            var all = await GetAllPagesAsync($"labels/{labelId}/releases", "releases", ParseLabelRelease, progress, ct);
+            // Un disco sale una vez por cada número de catálogo o sublabel con el que se publicó: una sola entrada.
+            return all.DistinctBy(r => r.ReleaseId).ToList();
+        });
+
+    /// <summary>Los discos de un sello o artista: de <see cref="Sources"/> si están, o de la API (y se guardan).</summary>
+    private async Task<IReadOnlyList<ReleaseSummary>> CachedDiscographyAsync(DiscographyKind kind, long id,
+        Func<Task<List<ReleaseSummary>>> fetch)
+    {
+        if (!RefreshSources && Sources?.TryGet(kind, id, out var cached) == true) return cached;
+        var releases = await fetch();
+        Sources?.Store(kind, id, releases);
+        return releases;
+    }
+
+    internal static ReleaseSummary ParseLabelRelease(JsonElement e) => new(
+        e.GetProperty("id").GetInt64(),
+        CleanArtist(TryString(e, "artist") ?? string.Empty),
+        TryString(e, "title") ?? string.Empty,
+        TryInt(e, "year") is { } y and > 0 ? y : null,
+        TryString(e, "format"),
+        TryString(e, "thumb"));
+
+    // ---------------------------------------------------------------- sellos y listas añadidos por URL
+
+    /// <summary>Nombre y número de discos de un sello, para añadirlo al árbol de fuentes.</summary>
+    public async Task<DiscogsListDescriptor> GetLabelAsync(long labelId, CancellationToken ct = default)
+    {
+        string name;
+        using (var doc = await GetJsonAsync($"labels/{labelId}", ct))
+            name = TryString(doc.RootElement, "name") ?? $"Sello {labelId}";
+
+        int? count = null;
+        using (var doc = await GetJsonAsync($"labels/{labelId}/releases?page=1&per_page=1", ct))
+            if (doc.RootElement.TryGetProperty("pagination", out var pg))
+                count = TryInt(pg, "items");
+
+        return new DiscogsListDescriptor(DiscogsListKind.Label, labelId, CleanArtist(name), count);
+    }
+
+    /// <summary>
+    /// Nombre y número de discos de cualquier lista pública. Si tiene sellos o artistas, el número no se
+    /// sabe hasta cargar sus discos, así que queda null.
+    /// </summary>
+    public async Task<DiscogsListDescriptor> GetListAsync(long listId, CancellationToken ct = default)
+    {
+        using var doc = await GetJsonAsync($"lists/{listId}", ct);
+        var root = doc.RootElement;
+        var types = root.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(i => TryString(i, "type")).ToList()
+            : [];
+        int? count = types.All(t => t is "release" or "master") ? types.Count : null;
+        return new DiscogsListDescriptor(DiscogsListKind.UserList, listId, TryString(root, "name") ?? $"Lista {listId}", count);
     }
 
     private async Task<long?> GetMasterMainReleaseAsync(long masterId, CancellationToken ct)

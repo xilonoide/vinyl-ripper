@@ -174,4 +174,30 @@ public sealed class SettingsStoreTests : IDisposable
         Assert.Equal([25, 50, 100, 200, 400, 400, 400], delays);
         Assert.True(delays.Sum() < 2000);
     }
+
+    [Fact]
+    public void Labels_and_lists_live_in_their_own_files()
+    {
+        var labels = new JsonFileStore<List<SavedSource>>(_paths.LabelsFile);
+        var lists = new JsonFileStore<List<SavedSource>>(_paths.ListsFile);
+        Assert.Empty(labels.Load());
+
+        labels.Save([new SavedSource { Id = 2971, Name = "Time Unlimited", Count = 57 }]);
+        lists.Save([new SavedSource { Id = 23026, Name = "Favourite Hard Trance" }]);
+
+        var label = Assert.Single(labels.Load());
+        Assert.Equal((2971L, "Time Unlimited", (int?)57), (label.Id, label.Name, label.Count));
+        Assert.Equal(23026, Assert.Single(lists.Load()).Id);
+        Assert.Equal(["labels.json", "lists.json"], Directory.GetFiles(_root).Select(Path.GetFileName).Order());
+    }
+
+    [Fact]
+    public void Corrupt_labels_file_is_set_aside()
+    {
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(_paths.LabelsFile, "{ no es json");
+
+        Assert.Empty(new JsonFileStore<List<SavedSource>>(_paths.LabelsFile).Load());
+        Assert.True(File.Exists(_paths.LabelsFile + ".corrupt"));
+    }
 }

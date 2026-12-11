@@ -61,6 +61,26 @@ public sealed class ReleaseDetailsCache
         }
     }
 
+    /// <summary>Olvida el detalle de unos discos (en memoria y en disco): se volverán a pedir si hacen falta.</summary>
+    /// <returns>Discos borrados del disco.</returns>
+    public int Remove(IEnumerable<long> releaseIds)
+    {
+        var removed = 0;
+        foreach (var id in releaseIds)
+        {
+            _memory.TryRemove(id, out _);
+            try
+            {
+                var path = PathFor(id);
+                if (!File.Exists(path)) continue;
+                File.Delete(path);
+                removed++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        return removed;
+    }
+
     /// <summary>Discos guardados en disco.</summary>
     public int Count
     {

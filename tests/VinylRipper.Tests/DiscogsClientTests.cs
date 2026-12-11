@@ -211,6 +211,191 @@ public class DiscogsClientHttpTests
     }
 
     [Fact]
+    public async Task Label_releases_follow_pagination_and_dedup()
+    {
+        var (client, handler) = Create();
+        handler.Routes["/labels/2971/releases?page=1&per_page=100"] = () => Json("""
+            { "pagination": { "pages": 2, "items": 3 }, "releases": [
+                { "id": 1, "artist": "Hardfloor (2)", "title": "Acperience", "year": 1992, "format": "12\"", "catno": "TU 001", "thumb": "t1" },
+                { "id": 1, "artist": "Hardfloor (2)", "title": "Acperience", "year": 1992, "format": "12\"", "catno": "TU 001R", "thumb": "t1" }
+            ] }
+            """);
+        handler.Routes["/labels/2971/releases?page=2&per_page=100"] = () => Json("""
+            { "pagination": { "pages": 2, "items": 3 }, "releases": [
+                { "id": 2, "artist": "Varios", "title": "Recopilatorio", "year": 0, "format": "CD", "catno": "TU 002" }
+            ] }
+            """);
+
+        var releases = await client.GetListReleasesAsync(new DiscogsListDescriptor(DiscogsListKind.Label, 2971, "Time Unlimited", null));
+
+        Assert.Equal([1L, 2L], releases.Select(r => r.ReleaseId));
+        Assert.Equal("Hardfloor", releases[0].Artist);
+        Assert.Equal(1992, releases[0].Year);
+        Assert.Equal("t1", releases[0].Thumb);
+        Assert.Null(releases[1].Year);
+    }
+
+    [Fact]
+    public async Task GetLabel_reads_name_and_release_count()
+    {
+        var (client, handler) = Create();
+        handler.Routes["/labels/2971"] = () => Json("""{ "id": 2971, "name": "Time Unlimited" }""");
+        handler.Routes["/labels/2971/releases?page=1&per_page=1"] = () => Json("""{ "pagination": { "pages": 57, "items": 57 }, "releases": [] }""");
+
+        var label = await client.GetLabelAsync(2971);
+
+        Assert.Equal(new DiscogsListDescriptor(DiscogsListKind.Label, 2971, "Time Unlimited", 57), label);
+        Assert.Equal("Label:2971", label.Key);
+    }
+
+    [Fact]
+    public async Task GetList_count_is_unknown_when_it_has_labels_or_artists()
+    {
+        var (client, handler) = Create();
+        handler.Routes["/lists/23026"] = () => Json("""
+            { "id": 23026, "name": "Favourite Hard Trance", "items": [
+                { "type": "release", "id": 1 }, { "type": "label", "id": 3 }
+            ] }
+            """);
+        handler.Routes["/lists/5"] = () => Json("""
+            { "id": 5, "name": "Sólo discos", "items": [ { "type": "release", "id": 1 }, { "type": "master", "id": 2 } ] }
+            """);
+
+        Assert.Null((await client.GetListAsync(23026)).Count);
+        Assert.Equal(2, (await client.GetListAsync(5)).Count);
+    }
+
+    [Fact]
+    public async Task List_expands_its_labels_and_artists_into_their_releases()
+    {
+        var (client, handler) = Create();
+        handler.Routes["/lists/23026"] = () => Json("""
+            { "id": 23026, "name": "Hard Trance", "items": [
+                { "type": "release", "id": 10, "display_title": "E-Razor - Yeti / Mantra" },
+                { "type": "label", "id": 2971, "display_title": "Time Unlimited" },
+                { "type": "artist", "id": 77, "display_title": "Hardfloor (2)" }
+            ] }
+            """);
+        handler.Routes["/labels/2971/releases?page=1&per_page=100"] = () => Json("""
+            { "pagination": { "pages": 1 }, "releases": [
+                { "id": 1, "artist": "Hardfloor (2)", "title": "Acperience", "year": 1992 },
+                { "id": 10, "artist": "E-Razor", "title": "Yeti / Mantra", "year": 1998 }
+            ] }
+            """);
+        handler.Routes["/artists/77/releases?sort=year&sort_order=asc&page=1&per_page=100"] = () => Json("""
+            { "pagination": { "pages": 1 }, "releases": [
+                { "id": 500, "type": "master", "main_release": 1, "role": "Main", "artist": "Hardfloor", "title": "Acperience", "year": 1992 },
+                { "id": 2, "type": "release", "role": "Main", "artist": "Hardfloor", "title": "Respect", "year": 1994, "format": "2xLP" },
+                { "id": 3, "type": "release", "role": "Appearance", "artist": "Various", "title": "Recopilatorio", "year": 1995 },
+                { "id": 4, "type": "release", "role": "TrackAppearance", "artist": "Various", "title": "Otro", "year": 1996 },
+                { "id": 501, "type": "master", "role": "Main", "artist": "Hardfloor", "title": "Sin edición" }
+            ] }
+            """);
+
+        var details = new List<string?>();
+        var releases = await client.GetListReleasesAsync(new DiscogsListDescriptor(DiscogsListKind.UserList, 23026, "Hard Trance", null),
+            new SynchronousProgress<PageProgress>(p => details.Add(p.Detail)));
+
+        // Sin repetidos: el 10 viene de la lista y del sello; el 1, del sello y del master del artista.
+        Assert.Equal([10L, 1L, 2L], releases.Select(r => r.ReleaseId));
+        Assert.Equal("2xLP", releases[2].Format);
+        Assert.Contains("Time Unlimited", details);
+        Assert.Contains("Hardfloor", details);
+    }
+
+    [Fact]
+    public async Task Missing_label_is_a_404_DiscogsException()
+    {
+        var (client, _) = Create();
+        var ex = await Assert.ThrowsAsync<DiscogsException>(() => client.GetLabelAsync(999));
+        Assert.Equal(404, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task Label_releases_are_cached_and_refresh_asks_again()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vinyl-ripper-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var cache = new SourceCache(dir);
+            var handler = new FakeHandler();
+            var http = new HttpClient(handler) { BaseAddress = new Uri(DiscogsClient.BaseUrl) };
+            var calls = 0;
+            handler.Routes["/labels/2971/releases?page=1&per_page=100"] = () =>
+            {
+                calls++;
+                return Json("""{ "pagination": { "pages": 1 }, "releases": [ { "id": 1, "artist": "Hardfloor (2)", "title": "Acperience", "year": 1992, "format": "LP", "thumb": "t" } ] }""");
+            };
+            var label = new DiscogsListDescriptor(DiscogsListKind.Label, 2971, "Time Unlimited", null);
+
+            var first = await new DiscogsClient(http, "tok") { Sources = cache }.GetListReleasesAsync(label);
+            var second = await new DiscogsClient(http, "tok") { Sources = cache }.GetListReleasesAsync(label);
+
+            Assert.Equal(1, calls);
+            Assert.Equal(first, second);
+            Assert.Equal(1, cache.Count);
+
+            await new DiscogsClient(http, "tok") { Sources = cache, RefreshSources = true }.GetListReleasesAsync(label);
+            Assert.Equal(2, calls);
+
+            Assert.Equal(1, cache.Clear());
+            Assert.Equal(0, cache.Count);
+            Assert.False(cache.TryGet(DiscographyKind.Label, 2971, out _));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task List_composition_is_cached_so_reopening_needs_no_requests()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vinyl-ripper-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var cache = new SourceCache(dir);
+            var handler = new FakeHandler();
+            var http = new HttpClient(handler) { BaseAddress = new Uri(DiscogsClient.BaseUrl) };
+            handler.Routes["/lists/5"] = () => Json("""
+                { "items": [ { "type": "master", "id": 500, "display_title": "Hardfloor - Acperience" }, { "type": "label", "id": 2971, "display_title": "Time Unlimited" } ] }
+                """);
+            handler.Routes["/masters/500"] = () => Json("""{ "main_release": 1 }""");
+            handler.Routes["/labels/2971/releases?page=1&per_page=100"] = () => Json("""{ "pagination": { "pages": 1 }, "releases": [ { "id": 2, "artist": "B", "title": "Dos" } ] }""");
+            var list = new DiscogsListDescriptor(DiscogsListKind.UserList, 5, "Lista", null);
+
+            var first = await new DiscogsClient(http, "tok") { Sources = cache }.GetListReleasesAsync(list);
+            var requests = handler.Requests.Count;
+            var second = await new DiscogsClient(http, "tok") { Sources = cache }.GetListReleasesAsync(list);
+
+            Assert.Equal([1L, 2L], first.Select(r => r.ReleaseId));
+            Assert.Equal(first, second);
+            Assert.Equal(requests, handler.Requests.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Broken_discography_file_is_ignored()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "vinyl-ripper-tests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var cache = new SourceCache(dir);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(cache.PathFor(DiscographyKind.Artist, 77), "{ roto");
+            Assert.False(cache.TryGet(DiscographyKind.Artist, 77, out _));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Retries_on_429()
     {
         var (client, handler) = Create();

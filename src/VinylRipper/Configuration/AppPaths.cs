@@ -26,6 +26,12 @@ public sealed class AppPaths
 
     public string SettingsFile => Path.Combine(Root, "settings.json");
 
+    /// <summary>Sellos añadidos por URL al nodo «Sellos» del árbol de fuentes.</summary>
+    public string LabelsFile => Path.Combine(Root, "labels.json");
+
+    /// <summary>Listas públicas de Discogs añadidas por URL al nodo «Listas».</summary>
+    public string ListsFile => Path.Combine(Root, "lists.json");
+
     /// <summary>Carpeta donde se descargan herramientas externas (yt-dlp).</summary>
     public string ToolsDirectory => Path.Combine(Root, "tools");
 
@@ -34,6 +40,9 @@ public sealed class AppPaths
 
     /// <summary>Detalle de discos ya pedidos a Discogs, para no volver a pedirlos. No se vacía.</summary>
     public string ReleaseCacheDirectory => Path.Combine(Root, "cache", "releases");
+
+    /// <summary>Discos de cada sello y artista y composición de cada lista ya cargados. Se renuevan con el botón de recargar.</summary>
+    public string SourceCacheDirectory => Path.Combine(Root, "cache", "sources");
 
     public void EnsureCreated()
     {

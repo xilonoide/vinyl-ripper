@@ -8,8 +8,10 @@ public enum DiscogsListKind
     Wantlist,
     /// <summary>Inventario (discos a la venta).</summary>
     Inventory,
-    /// <summary>Lista personalizada del usuario.</summary>
+    /// <summary>Lista de Discogs: una del usuario o cualquier lista pública añadida por su URL.</summary>
     UserList,
+    /// <summary>Sello discográfico añadido por su URL: todos los discos que ha publicado.</summary>
+    Label,
 }
 
 /// <summary>Una de las listas que el usuario puede elegir en el árbol de fuentes.</summary>
