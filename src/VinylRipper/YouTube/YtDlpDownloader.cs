@@ -80,6 +80,8 @@ public sealed class YtDlpDownloader : IAudioDownloader
 
         foreach (var arg in arguments)
             psi.ArgumentList.Add(arg);
+        // Sin las carpetas del PATH que son enlaces: Windows no deja a yt-dlp atravesarlas (WinError 448).
+        psi.Environment["PATH"] = SearchPath.WithoutLinks(psi.Environment.TryGetValue("PATH", out var path) ? path : null);
 
         using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var log = new StringBuilder();
