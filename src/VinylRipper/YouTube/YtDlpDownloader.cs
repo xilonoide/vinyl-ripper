@@ -17,6 +17,15 @@ public sealed record YtDlpOptions(string YtDlpPath, string? FfmpegPath, int Audi
     /// y algunas descargas fallan). null = que lo busque yt-dlp en el PATH.
     /// </summary>
     public string? DenoPath { get; init; }
+
+    /// <summary>
+    /// Contenido de un cookies.txt (formato Netscape) con la sesión de YouTube del usuario (<c>--cookies</c>),
+    /// ya descifrado de <see cref="YouTubeCookieStore"/>. Es la forma de usar la sesión de Brave, Chrome o Edge,
+    /// cuyas cookies yt-dlp no sabe descifrar. Cada proceso de yt-dlp lo recibe en un archivo temporal propio,
+    /// que se borra al acabar: en claro no se queda en disco, y varias descargas a la vez no se pisan (yt-dlp
+    /// reescribe el archivo al terminar). null = sin sesión.
+    /// </summary>
+    public string? Cookies { get; init; }
 }
 
 public sealed class YtDlpException : Exception
@@ -44,8 +53,8 @@ public sealed class YtDlpDownloader : IAudioDownloader
     public const string SearchPrefix = "ytsearch1:";
 
     /// <summary>
-    /// Resultados que se miran en una búsqueda. Se baja sólo uno, el primero que pase <see cref="MatchFilter"/>:
-    /// si el primero es un directo, el siguiente.
+    /// Resultados que se miran en una búsqueda. Se baja sólo uno, el primero que pase <see cref="SearchMatchFilter"/>:
+    /// si el primero es un directo o dura demasiado, el siguiente.
     /// </summary>
     internal const int SearchCandidates = 5;
 
@@ -54,6 +63,19 @@ public sealed class YtDlpDownloader : IAudioDownloader
     /// con ffmpeg sin fin. Los que ya terminaron (<c>was_live</c>) son vídeos normales y sí valen.
     /// </summary>
     internal const string MatchFilter = "!is_live & live_status != is_upcoming";
+
+    /// <summary>
+    /// En las búsquedas, vídeos de como mucho esto. Un resultado más largo no es la canción (un "5 horas de
+    /// fuegos artificiales", una sesión entera): se salta y se mira el siguiente, en vez de bajarlo hasta que
+    /// venza el plazo de la pista. Los vídeos de Discogs y las URL pegadas a mano no se filtran.
+    /// </summary>
+    public static readonly TimeSpan MaxSearchDuration = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// <see cref="MatchFilter"/> más la duración (<see cref="MaxSearchDuration"/>). Con "&lt;?" pasa si YouTube no
+    /// dice cuánto dura.
+    /// </summary>
+    internal static readonly string SearchMatchFilter = $"{MatchFilter} & duration <? {(int)MaxSearchDuration.TotalSeconds}";
 
     /// <summary>Construye la URL de búsqueda en YouTube de <paramref name="query"/>.</summary>
     public static string SearchUrl(string query) =>
@@ -84,7 +106,48 @@ public sealed class YtDlpDownloader : IAudioDownloader
         Directory.CreateDirectory(outputDirectory);
         if (_options.TempDirectory is not null) Directory.CreateDirectory(_options.TempDirectory);
         var expected = Path.Combine(outputDirectory, expectedFileName);
+        var cookiesCopy = WriteCookies(ref arguments);
+        try
+        {
+            return await RunProcessAsync(arguments, expected, expectedFileName, progress, ct);
+        }
+        finally
+        {
+            if (cookiesCopy is not null) try { File.Delete(cookiesCopy); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
 
+    /// <summary>Lo que va tras <c>--cookies</c> en los argumentos; al lanzar yt-dlp se cambia por el archivo temporal.</summary>
+    internal const string CookiesPlaceholder = "<cookies>";
+
+    /// <summary>
+    /// Escribe <see cref="YtDlpOptions.Cookies"/> en un archivo propio de este proceso, en la carpeta temporal,
+    /// lo pone tras <c>--cookies</c> y devuelve su ruta para borrarlo luego (null si no hay cookies).
+    /// </summary>
+    private string? WriteCookies(ref IEnumerable<string> arguments)
+    {
+        if (string.IsNullOrWhiteSpace(_options.Cookies)) return null;
+        var list = arguments.ToList();
+        var at = list.IndexOf(CookiesPlaceholder);
+        if (at < 0) return null;
+        var directory = _options.TempDirectory ?? Path.GetTempPath();
+        var copy = Path.Combine(directory, $"cookies-{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(copy, _options.Cookies);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new YtDlpException($"No se ha podido preparar tu sesión de YouTube para yt-dlp en {directory}: {ex.Message}");
+        }
+        list[at] = copy;
+        arguments = list;
+        return copy;
+    }
+
+    private async Task<string> RunProcessAsync(IEnumerable<string> arguments, string expected, string expectedFileName,
+        IProgress<YtDlpProgress>? progress, CancellationToken ct)
+    {
         var psi = new ProcessStartInfo
         {
             FileName = _options.YtDlpPath,
@@ -157,7 +220,7 @@ public sealed class YtDlpDownloader : IAudioDownloader
         var message = output.Contains("Downloading 0 items", StringComparison.Ordinal)
             ? "YouTube no ha encontrado ningún vídeo con esa búsqueda."
             : output.Contains("does not pass filter", StringComparison.Ordinal)
-                ? "Sólo hay emisiones en directo, que no se pueden bajar (no terminan nunca)."
+                ? $"Ningún resultado vale: son emisiones en directo, que no terminan nunca, o vídeos de más de {MaxSearchDuration.TotalMinutes:0} minutos, que no son la canción."
                 : $"yt-dlp terminó sin generar {expectedFileName}.";
         throw new YtDlpException(message) { ExitCode = 0, Output = output };
     }
@@ -200,7 +263,7 @@ public sealed class YtDlpDownloader : IAudioDownloader
             // irían al mismo nombre de archivo.
             yield return "--playlist-items"; yield return "1";
         }
-        yield return "--match-filter"; yield return MatchFilter;
+        yield return "--match-filter"; yield return search ? SearchMatchFilter : MatchFilter;
         yield return "--newline";
         yield return "--no-colors";
         yield return "--no-mtime";
@@ -232,6 +295,11 @@ public sealed class YtDlpDownloader : IAudioDownloader
             yield return "--cookies-from-browser";
             yield return _options.CookiesFromBrowser;
         }
+        else if (!string.IsNullOrWhiteSpace(_options.Cookies))
+        {
+            yield return "--cookies";
+            yield return CookiesPlaceholder;
+        }
 
         yield return "--";
         yield return urlOrSearch;
@@ -257,6 +325,10 @@ public sealed class YtDlpDownloader : IAudioDownloader
         var error = lines.LastOrDefault(l => l.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase));
         if (error is not null)
         {
+            // Las cookies importadas ya no valen: el error de debajo («no eres un bot») es por eso. Se deja detrás
+            // para que se siga reconociendo como bloqueo.
+            if (output.Contains(YouTubeCookies.RotatedMarker, StringComparison.OrdinalIgnoreCase))
+                return $"{YouTubeCookies.RotatedMessage} ({error})";
             if (error.Contains("ffprobe and ffmpeg not found", StringComparison.OrdinalIgnoreCase) ||
                 error.Contains("ffmpeg not found", StringComparison.OrdinalIgnoreCase))
                 return "yt-dlp necesita ffmpeg para convertir el audio y no lo encuentra. Instálalo o indica su ruta en la configuración.";
@@ -264,7 +336,8 @@ public sealed class YtDlpDownloader : IAudioDownloader
                 return $"No se pueden leer las cookies de ese navegador mientras está abierto: ciérralo y vuelve a intentarlo. ({error})";
             if (error.Contains("DPAPI", StringComparison.OrdinalIgnoreCase) ||
                 (error.Contains("decrypt", StringComparison.OrdinalIgnoreCase) && error.Contains("cookie", StringComparison.OrdinalIgnoreCase)))
-                return $"yt-dlp no sabe descifrar las cookies de ese navegador (Chrome y Edge las cifran de una forma que no puede leer). Con Firefox suele funcionar. ({error})";
+                return "yt-dlp no sabe descifrar las cookies de ese navegador (Brave, Chrome y Edge las cifran de una forma que no puede leer). " +
+                       $"Con Firefox suele funcionar; con los demás, exporta un cookies.txt e impórtalo en ⚙ → Sesión de YouTube. ({error})";
             if (error.Contains("Unsupported URL", StringComparison.OrdinalIgnoreCase))
                 return $"yt-dlp no sabe bajar audio de esa dirección: no es una web que conozca o la página no tiene vídeo ni audio. ({error})";
             return error;

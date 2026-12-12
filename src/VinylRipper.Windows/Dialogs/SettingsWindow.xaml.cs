@@ -61,6 +61,12 @@ public partial class SettingsWindow : Window
             _vm.YtDlpPath = dlg.FileName;
     }
 
+    private void BrowseCookies_Click(object sender, RoutedEventArgs e)
+    {
+        if (CookiesFilePicker.Pick(this) is { } path)
+            _vm.ImportSession(path);
+    }
+
     private void BrowseFfmpeg_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog { Title = "Ejecutable de ffmpeg", Filter = "ffmpeg|ffmpeg.exe;ffmpeg|Ejecutables|*.exe|Todos|*.*" };

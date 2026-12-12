@@ -31,6 +31,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         RefreshDetected();
         RefreshReleaseCache();
+        RefreshSession();
     }
 
     public static IReadOnlyList<AudioQualityOption> AudioQualities { get; } =
@@ -54,6 +55,16 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _ytDlpPath;
     [ObservableProperty] private string _ffmpegPath;
     [ObservableProperty] private AudioQualityOption _audioQuality;
+
+    /// <summary>"✔ Guardada (importada el …)", "No hay ninguna" o por qué no se ha podido importar.</summary>
+    [ObservableProperty] private string _sessionStatus = string.Empty;
+    [ObservableProperty] private bool _sessionStatusIsError;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RemoveSessionCommand))]
+    private bool _hasSession;
+
+    public static string CookiesHowTo => YouTubeCookies.HowToExport;
 
     [ObservableProperty] private string? _detectedYtDlp;
     [ObservableProperty] private string? _detectedFfmpeg;
@@ -105,6 +116,47 @@ public sealed partial class SettingsViewModel : ObservableObject
         _services.Settings.FfmpegPath = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
         _services.Save();
         RefreshDetected();
+    }
+
+    private void RefreshSession()
+    {
+        var store = _services.YouTubeSession;
+        HasSession = store.Exists;
+        SessionStatusIsError = store.Exists && store.Load() is null;
+        SessionStatus = !store.Exists ? "No hay ninguna: descargas y escuchas van sin tu cuenta."
+            : SessionStatusIsError ? "✖ La sesión guardada no se puede usar (de otro usuario de Windows o dañada): impórtala otra vez."
+            : $"✔ Guardada y cifrada (importada el {store.ImportedAt:dd/MM/yyyy HH:mm}). Descargas y escuchas van con tu cuenta.";
+    }
+
+    /// <summary>Importa el cookies.txt elegido: lo guarda cifrado y borra el original.</summary>
+    public void ImportSession(string cookiesTxt)
+    {
+        var (error, notDeleted) = _services.YouTubeSession.Import(cookiesTxt);
+        RefreshSession();
+        if (error is not null)
+        {
+            SessionStatusIsError = true;
+            SessionStatus = "✖ " + error;
+        }
+        else
+        {
+            SessionStatus += notDeleted is null ? " El archivo original se ha borrado." : " " + notDeleted;
+        }
+    }
+
+    private bool CanRemoveSession() => HasSession;
+
+    [RelayCommand(CanExecute = nameof(CanRemoveSession))]
+    private void RemoveSession()
+    {
+        try { _services.YouTubeSession.Remove(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SessionStatusIsError = true;
+            SessionStatus = $"✖ No se ha podido borrar: {ex.Message}";
+            return;
+        }
+        RefreshSession();
     }
 
     partial void OnAudioQualityChanged(AudioQualityOption value)

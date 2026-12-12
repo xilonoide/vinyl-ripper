@@ -16,6 +16,9 @@ public sealed record AppServices(AppPaths Paths, SettingsStore Store, TokenProte
     /// <summary>Detalle de discos ya pedidos a Discogs (tracklist, vídeos, portada), guardado en disco.</summary>
     public ReleaseDetailsCache Releases { get; } = new(Paths.ReleaseCacheDirectory);
 
+    /// <summary>Sesión de YouTube importada de un cookies.txt, cifrada con DPAPI; descargas y escuchas la usan si la hay.</summary>
+    public YouTubeCookieStore YouTubeSession { get; } = new(Paths.YouTubeSessionFile, new DpapiSecretProtector());
+
     /// <summary>Discos de cada sello y artista, y de qué está hecha cada lista, ya cargados.</summary>
     public SourceCache SourceCache { get; } = new(Paths.SourceCacheDirectory);
 

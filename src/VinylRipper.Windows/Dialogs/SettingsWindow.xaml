@@ -159,6 +159,34 @@
             Con él yt-dlp resuelve los retos de JavaScript de YouTube; sin él faltan formatos y algunas pistas no se pueden bajar.
         </TextBlock>
 
+        <!-- Sesión de YouTube -->
+        <TextBlock Style="{StaticResource Heading}" Margin="0,20,0,0">Sesión de YouTube</TextBlock>
+        <Grid Margin="0,4,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding SessionStatus}" TextWrapping="Wrap" VerticalAlignment="Center">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding SessionStatusIsError}" Value="True">
+                                <Setter Property="Foreground" Value="{StaticResource Brush.Error}" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+            <Button Grid.Column="1" Margin="10,0,0,0" Content="Importar cookies.txt…" Click="BrowseCookies_Click" />
+            <Button Grid.Column="2" Margin="10,0,0,0" Content="Quitar" Command="{Binding RemoveSessionCommand}" />
+        </Grid>
+        <TextBlock Style="{StaticResource Hint}">
+            Con tu sesión guardada, las descargas y la escucha previa van siempre con tu cuenta: así YouTube no pide «confirma que no eres un bot».
+            Brave, Chrome y Edge no dejan a yt-dlp leer su sesión directamente, así que hay que exportarla:
+        </TextBlock>
+        <TextBlock Style="{StaticResource Hint}" Text="{Binding CookiesHowTo, Mode=OneTime}" />
+
         <!-- Ocupado -->
         <StackPanel Margin="0,20,0,0" Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}">
             <StackPanel Orientation="Horizontal">

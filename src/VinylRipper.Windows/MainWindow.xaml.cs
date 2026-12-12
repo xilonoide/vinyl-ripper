@@ -33,6 +33,7 @@ public partial class MainWindow : Window
             DarkMessageBox.ShowWithChoice(this, title, message, kind, action, secondary);
         vm.AskManualUrl = (trackName, download) => ManualUrlDialog.Show(this, trackName, download);
         vm.AskSourceUrl = (title, hint, add) => AddSourceDialog.Show(this, title, hint, add);
+        vm.PickCookiesFile = () => CookiesFilePicker.Pick(this);
         vm.RequestSettings = OpenSettingsDialog;
 
         RestorePlacement(services.Settings.Window);

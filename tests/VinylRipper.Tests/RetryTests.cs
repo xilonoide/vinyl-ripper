@@ -572,6 +572,66 @@ public sealed class RipServiceRetryTests : IDisposable
     }
 
     [Fact]
+    public async Task Continuing_skips_tracks_that_failed_for_a_lasting_reason_but_retries_passing_ones()
+    {
+        var tracks = Tracks(("A1", "Pigs"), ("A2", "Dogs"), ("B1", "Sheep"));
+        var first = new FakeDownloader
+        {
+            WriteSource = true,
+            OnDownload = name =>
+            {
+                if (name == "Pink Floyd - Pigs") throw new YtDlpException("YouTube no ha encontrado ningún vídeo con esa búsqueda.");
+                if (name == "Pink Floyd - Sheep") throw new YtDlpException("ERROR: HTTP Error 500: Internal Server Error");
+            },
+        };
+        var cut = await Service(first).RipAsync(tracks, _dir);
+        Assert.Equal(2, cut.Failures.Count);
+        Assert.True(File.Exists(Path.Combine(_dir, FailedTracksLog.FileName)));
+        Assert.Equal((1, 1), RipService.CountDone(tracks, _dir)); // Dogs bajada; Pigs falló por algo que no cambia
+
+        // Al continuar, Pigs no se intenta (vuelve como fallo, con su motivo) y Sheep, que fue pasajero, sí.
+        var again = new FakeDownloader { WriteSource = true };
+        var continued = await Service(again).RipAsync(tracks, _dir);
+        Assert.Equal(0, again.CallsFor("Pink Floyd - Pigs"));
+        Assert.Equal(1, again.CallsFor("Pink Floyd - Sheep"));
+        Assert.Equal(1, continued.SkippedFailed);
+        Assert.Contains("ningún vídeo", continued.Failures.Single().Error);
+        Assert.Equal((2, 1), RipService.CountDone(tracks, _dir));
+
+        // «Reintentar» (o retryFailed) sí la prueba; al salir bien, el registro se queda vacío y se borra.
+        var retried = await Service(again).RetryAsync(continued.Failures, _dir);
+        Assert.Equal(1, retried.Downloaded);
+        Assert.Equal((3, 0), RipService.CountDone(tracks, _dir));
+        Assert.False(File.Exists(Path.Combine(_dir, FailedTracksLog.FileName)));
+    }
+
+    [Fact]
+    public async Task Asking_to_retry_failed_tracks_tries_them_again()
+    {
+        var tracks = Tracks(("A1", "Pigs"));
+        var broken = new FakeDownloader { OnDownload = _ => throw new YtDlpException("ERROR: [youtube] x: Video unavailable") };
+        await Service(broken).RipAsync(tracks, _dir);
+
+        var downloader = new FakeDownloader { WriteSource = true };
+        var result = await Service(downloader).RipAsync(tracks, _dir, retryFailed: true);
+
+        Assert.Equal(1, downloader.CallsFor("Pink Floyd - Pigs"));
+        Assert.Equal(1, result.Downloaded);
+        Assert.Equal(0, result.SkippedFailed);
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] x: Sign in to confirm you're not a bot.", false)]
+    [InlineData("ERROR: HTTP Error 429: Too Many Requests", false)]
+    [InlineData(RipService.NotTriedMessage, false)]
+    [InlineData("YouTube no ha encontrado ningún vídeo con esa búsqueda.", true)]
+    [InlineData("ERROR: [youtube] x: Video unavailable", true)]
+    public void Only_lasting_errors_are_skipped_next_time(string error, bool lasting)
+    {
+        Assert.Equal(lasting, FailedTracksLog.IsLasting([new RipAttempt("ytsearch1:x", error)]));
+    }
+
+    [Fact]
     public void Nothing_is_already_there_in_a_folder_that_does_not_exist()
     {
         Assert.Equal(0, RipService.CountAlreadyThere(Tracks(("A1", "Pigs")), Path.Combine(_dir, "no-existe")));

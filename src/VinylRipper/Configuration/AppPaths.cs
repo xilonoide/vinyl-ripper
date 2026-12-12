@@ -32,6 +32,9 @@ public sealed class AppPaths
     /// <summary>Listas públicas de Discogs añadidas por URL al nodo «Listas».</summary>
     public string ListsFile => Path.Combine(Root, "lists.json");
 
+    /// <summary>Sesión de YouTube importada de un cookies.txt, cifrada (ver <see cref="YouTube.YouTubeCookieStore"/>).</summary>
+    public string YouTubeSessionFile => Path.Combine(Root, "youtube-session.bin");
+
     /// <summary>Carpeta donde se descargan herramientas externas (yt-dlp).</summary>
     public string ToolsDirectory => Path.Combine(Root, "tools");
 

@@ -91,9 +91,11 @@ public sealed record RipFallback(RipItem Item, string Source, IReadOnlyList<RipA
 /// se baja una sola vez.</param>
 /// <param name="Blocked">Se ha parado porque YouTube seguía bloqueando tras la pausa (<see cref="ThrottleGuard"/>):
 /// las pistas que no se llegaron a intentar están en <see cref="Failures"/>.</param>
+/// <param name="SkippedFailed">De <see cref="Failures"/>, las que no se han intentado porque ya fallaron en esta carpeta
+/// por algo que no cambia (<see cref="FailedTracksLog"/>); con «Reintentar» se prueban también.</param>
 public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyList<RipFailure> Failures,
     IReadOnlyList<string> ReleasesWithoutCover, IReadOnlyList<RipFallback> Fallbacks, int RecoveredOnRetry = 0,
-    int AlreadyThere = 0, int SameFile = 0, bool Blocked = false);
+    int AlreadyThere = 0, int SameFile = 0, bool Blocked = false, int SkippedFailed = 0);
 
 /// <summary>
 /// Orquesta el ripeo de un conjunto de pistas: por cada disco implicado obtiene sus vídeos de Discogs
@@ -142,16 +144,19 @@ public sealed class RipService
 
     /// <summary>
     /// Baja las pistas y, al final, reintenta una vez las que hayan fallado. Las que ya tienen su MP3 en
-    /// <paramref name="outputFolder"/> (de una descarga anterior que se cortó) no se vuelven a bajar.
+    /// <paramref name="outputFolder"/> (de una descarga anterior que se cortó) no se vuelven a bajar, ni las
+    /// que ya fallaron ahí por algo que no cambia (<see cref="FailedTracksLog"/>), salvo con
+    /// <paramref name="retryFailed"/>: ésas vuelven como fallos sin intentarlas.
     /// </summary>
     /// <param name="outputFolder">Carpeta ya creada (normalmente <see cref="OutputFolders.CreateNext"/>) o la de
     /// una descarga anterior que se quiere completar.</param>
     public async Task<RipResult> RipAsync(IReadOnlyList<TrackSelection> tracks, string outputFolder,
-        IProgress<RipProgress>? progress = null, CancellationToken ct = default)
+        IProgress<RipProgress>? progress = null, CancellationToken ct = default, bool retryFailed = false)
     {
         Directory.CreateDirectory(outputFolder);
-        var (items, skipped, sameFile) = await PlanAsync(tracks, outputFolder, progress, ct);
-        var first = await DownloadAsync(items, RipPhase.Downloading, progress, ct);
+        var log = new FailedTracksLog(outputFolder);
+        var (items, skipped, sameFile, known) = await PlanAsync(tracks, outputFolder, retryFailed ? null : log, progress, ct);
+        var first = await DownloadAsync(items, RipPhase.Downloading, progress, ct, log);
 
         // Las que se saltaron por tardar demasiado no se reintentan solas: volverían a tenerlo todo parado.
         // Y si YouTube ha bloqueado la pasada, reintentar ahora sería lo mismo.
@@ -161,7 +166,7 @@ public sealed class RipService
         {
             progress?.Report(new RipProgress(RipPhase.Retrying, 0, toRetry.Count, string.Empty, [], 0));
             await Task.Delay(_retryPause, ct);
-            var retry = await DownloadAsync(toRetry.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
+            var retry = await DownloadAsync(toRetry.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct, log);
             var order = items.Select((item, index) => (item, index)).ToDictionary(x => x.item, x => x.index);
             var failures = first.Failures.Where(f => f.TimedOut).Concat(retry.Failures).OrderBy(f => order[f.Item]).ToList();
             result = new Pass(first.Downloaded + retry.Downloaded, failures,
@@ -169,9 +174,9 @@ public sealed class RipService
         }
 
         progress?.Report(new RipProgress(RipPhase.Done, items.Count, items.Count, string.Empty, [], 0));
-        return new RipResult(outputFolder, result.Downloaded, result.Failures, result.WithoutCover, result.Fallbacks,
+        return new RipResult(outputFolder, result.Downloaded, [.. result.Failures, .. known], result.WithoutCover, result.Fallbacks,
             RecoveredOnRetry: first.Failures.Count - result.Failures.Count, AlreadyThere: skipped, SameFile: sameFile,
-            Blocked: result.Blocked);
+            Blocked: result.Blocked, SkippedFailed: known.Count);
     }
 
     /// <summary>
@@ -179,15 +184,30 @@ public sealed class RipService
     /// <see cref="RipAsync"/> se saltaría al continuar ahí una descarga que se cortó.
     /// </summary>
     public static int CountAlreadyThere(IReadOnlyList<TrackSelection> tracks, string outputFolder) =>
-        Directory.Exists(outputFolder)
-            ? PlanNames(tracks, outputFolder).Sum(r => r.Tracks.Count(t => File.Exists(t.Mp3Path)))
-            : 0;
+        CountDone(tracks, outputFolder).AlreadyThere;
+
+    /// <summary>
+    /// De <paramref name="tracks"/>, cuántas tienen ya su MP3 en <paramref name="outputFolder"/> y cuántas, sin él,
+    /// ya fallaron ahí por algo que no cambia: las que <see cref="RipAsync"/> se saltaría al continuar ahí.
+    /// </summary>
+    public static (int AlreadyThere, int Failed) CountDone(IReadOnlyList<TrackSelection> tracks, string outputFolder)
+    {
+        if (!Directory.Exists(outputFolder)) return (0, 0);
+        var log = new FailedTracksLog(outputFolder);
+        int already = 0, failed = 0;
+        foreach (var track in PlanNames(tracks, outputFolder).SelectMany(r => r.Tracks))
+        {
+            if (File.Exists(track.Mp3Path)) already++;
+            else if (log.LastingFailure(track.Mp3Path) is not null) failed++;
+        }
+        return (already, failed);
+    }
 
     /// <summary>Vuelve a intentar pistas que fallaron (p. ej. cuando el usuario pulsa "Reintentar").</summary>
     public async Task<RipResult> RetryAsync(IReadOnlyList<RipFailure> failures, string outputFolder,
         IProgress<RipProgress>? progress = null, CancellationToken ct = default)
     {
-        var pass = await DownloadAsync(failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
+        var pass = await DownloadAsync(failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct, new FailedTracksLog(outputFolder));
         progress?.Report(new RipProgress(RipPhase.Done, failures.Count, failures.Count, string.Empty, [], 0));
         return new RipResult(outputFolder, pass.Downloaded, pass.Failures, pass.WithoutCover, pass.Fallbacks,
             RecoveredOnRetry: pass.Downloaded, Blocked: pass.Blocked);
@@ -205,7 +225,11 @@ public sealed class RipService
         var pass = await DownloadAsync([staging], RipPhase.Downloading, progress, ct);
         var staged = Path.Combine(item.ReleaseDirectory, staging.FileName + ".mp3");
         if (pass.Downloaded > 0 && File.Exists(staged))
-            File.Move(staged, Path.Combine(item.ReleaseDirectory, item.FileName + ".mp3"), overwrite: true);
+        {
+            var mp3 = Path.Combine(item.ReleaseDirectory, item.FileName + ".mp3");
+            File.Move(staged, mp3, overwrite: true);
+            new FailedTracksLog(outputFolder).Succeeded(mp3);
+        }
 
         progress?.Report(new RipProgress(RipPhase.Done, 1, 1, string.Empty, [], 0));
         var failures = pass.Failures.Select(f => new RipFailure(item, f.Attempts)).ToList();
@@ -245,13 +269,16 @@ public sealed class RipService
     /// Decide, disco a disco, la fuente, la carpeta y el nombre de cada pista. Los vídeos de Discogs son la
     /// mejor fuente (si no hay, se busca en YouTube); la misma respuesta trae la portada a tamaño completo.
     /// Las pistas cuyo MP3 ya existe se cuentan aparte y no se planifican; un disco que ya está entero ni
-    /// se pide a Discogs. Varias ediciones del mismo disco (CD, casete, reedición…) van a la misma carpeta
+    /// se pide a Discogs. Las que ya fallaron por algo que no cambia (si hay <paramref name="failedLog"/>) no se
+    /// bajan: vuelven en <c>Known</c> como fallos, con su motivo de entonces. Varias ediciones del mismo disco (CD, casete, reedición…) van a la misma carpeta
     /// con los mismos nombres: cada MP3 se baja una sola vez, con la primera que lo pide.
     /// </summary>
-    private async Task<(List<RipItem> Items, int Skipped, int SameFile)> PlanAsync(IReadOnlyList<TrackSelection> tracks,
-        string outputFolder, IProgress<RipProgress>? progress, CancellationToken ct)
+    private async Task<(List<RipItem> Items, int Skipped, int SameFile, List<RipFailure> Known)> PlanAsync(
+        IReadOnlyList<TrackSelection> tracks, string outputFolder, FailedTracksLog? failedLog,
+        IProgress<RipProgress>? progress, CancellationToken ct)
     {
         var items = new List<RipItem>(tracks.Count);
+        var known = new List<RipFailure>();
         var skipped = 0;
         var sameFile = 0;
         var plannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -259,16 +286,22 @@ public sealed class RipService
         {
             ct.ThrowIfCancellationRequested();
             var pending = new List<bool>(planned.Tracks.Count);
+            var failedBefore = new List<FailedTrack?>(planned.Tracks.Count);
             foreach (var track in planned.Tracks)
             {
+                failedBefore.Add(null);
                 if (File.Exists(track.Mp3Path)) { skipped++; pending.Add(false); }
                 else if (!plannedPaths.Add(track.Mp3Path)) { sameFile++; pending.Add(false); }
-                else pending.Add(true);
+                else
+                {
+                    failedBefore[^1] = failedLog?.LastingFailure(track.Mp3Path);
+                    pending.Add(true);
+                }
             }
             if (!pending.Contains(true)) continue;
 
             var release = planned.Release;
-            progress?.Report(new RipProgress(RipPhase.Resolving, items.Count + skipped + sameFile, tracks.Count, planned.Name, [], 0));
+            progress?.Report(new RipProgress(RipPhase.Resolving, items.Count + known.Count + skipped + sameFile, tracks.Count, planned.Name, [], 0));
 
             IReadOnlyList<Video> videos = [];
             var coverUrl = release.Thumb; // si Discogs no responde, vale la miniatura de la lista
@@ -293,11 +326,14 @@ public sealed class RipService
                 if (video is not null) usedVideos.Add(video.Uri);
                 if (!pending[i]) continue;
                 var alternatives = TrackMatcher.SearchSources(release.Artist, track.Selection.Track).Where(s => s != source).ToList();
-                items.Add(new RipItem(track.Selection, planned.Name, planned.Directory, track.FileName,
-                    source, alternatives, coverUrl, details));
+                var item = new RipItem(track.Selection, planned.Name, planned.Directory, track.FileName,
+                    source, alternatives, coverUrl, details);
+                // Se planifica igual (con su disco ya pedido a Discogs) para poder reintentarla o bajarla de una URL.
+                if (failedBefore[i] is { } before) known.Add(new RipFailure(item, before.Attempts));
+                else items.Add(item);
             }
         }
-        return (items, skipped, sameFile);
+        return (items, skipped, sameFile, known);
     }
 
     /// <summary>
@@ -310,8 +346,9 @@ public sealed class RipService
     /// Baja las pistas (<see cref="MaxParallelDownloads"/> a la vez, en orden de lista) e incrusta la
     /// portada de su disco; los fallos se apuntan y se sigue con las demás.
     /// </summary>
+    /// <param name="failedLog">Donde se apunta, pista a pista, lo que falla y lo que sale (null = en ningún sitio).</param>
     private async Task<Pass> DownloadAsync(IReadOnlyList<RipItem> items, RipPhase phase,
-        IProgress<RipProgress>? progress, CancellationToken ct)
+        IProgress<RipProgress>? progress, CancellationToken ct, FailedTracksLog? failedLog = null)
     {
         var guard = new ThrottleGuard(_throttlePause);
         var tracker = new PassTracker(phase, items.Count, progress, guard);
@@ -342,6 +379,9 @@ public sealed class RipService
                 var outcome = await DownloadOneAsync(item, covers[item.ReleaseDirectory], tracker, ct);
                 failed = outcome.Source is null;
                 guard.Finished(epoch, throttled: failed && outcome.Failed is [.., var last] && IsThrottling(last.Error));
+                var mp3Path = Path.Combine(item.ReleaseDirectory, item.FileName + ".mp3");
+                if (failed) failedLog?.Failed(mp3Path, outcome.Failed);
+                else failedLog?.Succeeded(mp3Path);
                 lock (gate)
                 {
                     if (failed) failures.Add(new RipFailure(item, outcome.Failed));

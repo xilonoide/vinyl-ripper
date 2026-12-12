@@ -82,6 +82,9 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public Func<string, string, MessageKind, string, string, bool?>? AskChoice { get; set; }
 
+    /// <summary>Elegir el cookies.txt con la sesión de YouTube para importarlo; null si se cancela.</summary>
+    public Func<string?>? PickCookiesFile { get; set; }
+
     /// <summary>Abre el popup de la URL manual (nombre de la pista, descarga que lanza al aceptar).</summary>
     public Action<string, ManualUrlDownload>? AskManualUrl { get; set; }
 
@@ -892,13 +895,15 @@ public sealed partial class MainViewModel : ObservableObject
 
             // 3. Carpeta de salida: la de la última descarga si se quiere completar (se cortó a medias), o una nueva numerada.
             var tracks = Selected.ToList();
-            var folder = await ChooseOutputFolderAsync(tracks);
-            if (folder is null) return;
+            if (await ChooseOutputFolderAsync(tracks) is not var (folder, retryFailed)) return;
             LastOutputFolder = folder;
             _services.Settings.LastOutputFolder = folder;
             _services.Save();
 
-            var rip = CreateRipService(token, ytDlp, ffmpeg);
+            // Con la sesión de YouTube guardada siempre que haya una que valga. Si no la hay y
+            // YouTube bloquea, se ofrece importarla y el resto de la descarga va con ella.
+            var cookies = SavedCookies();
+            var rip = CreateRipService(token, ytDlp, ffmpeg, cookies: cookies);
 
             // El tiempo estimado se cuenta por pasada: la de descarga y, aparte, cada una de reintento.
             var eta = new RipEta();
@@ -926,7 +931,8 @@ public sealed partial class MainViewModel : ObservableObject
             _markedFolder = folder;
             var startedAt = DateTime.Now;
             var clock = Stopwatch.StartNew();
-            var result = await rip.RipAsync(tracks, folder, progress, cts.Token);
+            var result = await rip.RipAsync(tracks, folder, progress, cts.Token, retryFailed);
+            var skippedFailed = result.SkippedFailed;
             var alreadyThere = result.AlreadyThere;
             var sameFile = result.SameFile;
             var downloaded = result.Downloaded;
@@ -945,17 +951,35 @@ public sealed partial class MainViewModel : ObservableObject
                 if (result.Failures.Count > 0 || fallbacks.Count > 0 || logPath is not null)
                     logNote = WriteRipLog(new RipLogData(startedAt, clock.Elapsed, folder, downloaded, result.Failures, fallbacks), ref logPath);
 
-                var summary = BuildDownloadSummary(folder, downloaded, alreadyThere, sameFile, recovered, result.Failures, fallbacks.Count, withoutCover, logNote, result.Blocked);
+                var summary = BuildDownloadSummary(folder, downloaded, alreadyThere, sameFile, recovered, result.Failures, fallbacks.Count, withoutCover, logNote, result.Blocked, withSession: cookies is not null, skippedFailed: skippedFailed);
                 if (result.Failures.Count == 0)
                 {
                     ShowMessage?.Invoke("Descarga terminada", summary, MessageKind.Success);
                     break;
                 }
                 var title = result.Blocked ? "Descarga parada: YouTube está bloqueando" : "Descarga terminada";
-                if (AskAction?.Invoke(title, summary, MessageKind.Warning, "Reintentar") != true) break;
+                // Con la sesión guardada caducada (el navegador renovó las cookies), se ofrece importar otra.
+                var rotated = cookies is not null &&
+                              result.Failures.Any(f => f.Error.StartsWith(YouTubeCookies.RotatedMessage, StringComparison.Ordinal));
+                if ((result.Blocked && cookies is null) || rotated)
+                {
+                    var choice = rotated
+                        ? AskChoice?.Invoke(title, $"{YouTubeCookies.RotatedMessage}\n\n{summary}", MessageKind.Warning, "Importar otra vez", "Reintentar")
+                        : AskChoice?.Invoke(title, summary, MessageKind.Warning, "Seguir con mi sesión", "Reintentar sin sesión");
+                    if (choice is null) break;
+                    if (choice == true)
+                    {
+                        var imported = rotated ? PickAndImportCookies() : ImportCookies();
+                        if (imported is null) continue; // sin sesión nueva, de vuelta al aviso
+                        cookies = imported;
+                        rip = CreateRipService(token, ytDlp, ffmpeg, cookies: cookies);
+                    }
+                }
+                else if (AskAction?.Invoke(title, summary, MessageKind.Warning, "Reintentar") != true) break;
 
                 clock.Start();
                 result = await rip.RetryAsync(result.Failures, folder, progress, cts.Token);
+                skippedFailed = 0;
                 downloaded += result.Downloaded;
                 recovered += result.RecoveredOnRetry;
                 withoutCover = withoutCover.Union(result.ReleasesWithoutCover).ToList();
@@ -984,38 +1008,97 @@ public sealed partial class MainViewModel : ObservableObject
     /// de Windows, la app cerrada…), pregunta si continuarla bajando sólo las que faltan o empezar en una
     /// carpeta nueva. Devuelve la carpeta elegida, o null si se cierra el aviso sin elegir.
     /// </summary>
-    private async Task<string?> ChooseOutputFolderAsync(IReadOnlyList<TrackSelection> tracks)
+    /// <returns>
+    /// La carpeta y si reintentar ahí las pistas que ya fallaron por algo que no cambia (<see cref="FailedTracksLog"/>),
+    /// que si no se saltan; null si se cierra el aviso sin elegir.
+    /// </returns>
+    private async Task<(string Folder, bool RetryFailed)?> ChooseOutputFolderAsync(IReadOnlyList<TrackSelection> tracks)
     {
         var last = LastOutputFolder;
         if (!string.IsNullOrEmpty(last) && Directory.Exists(last))
         {
             BusyText = "Comprobando la última descarga…";
-            var already = await Task.Run(() => RipService.CountAlreadyThere(tracks, last));
+            var (already, failed) = await Task.Run(() => RipService.CountDone(tracks, last));
             BusyText = null;
+            const string Lasting = "por algo que no cambia reintentando (no están en YouTube, el vídeo es demasiado largo o no está disponible)";
             if (already == tracks.Count)
             {
                 var again = $"Las {tracks.Count} pistas seleccionadas ya están en la carpeta de la última descarga:\n{last}\n\n" +
                             "¿Bajarlas otra vez en una carpeta nueva?";
                 if (AskAction?.Invoke("Descargar", again, MessageKind.Info, "Carpeta nueva") != true) return null;
             }
-            else if (already > 0)
+            else if (failed > 0 && already + failed == tracks.Count)
             {
                 var message = $"La carpeta de la última descarga ya tiene {already} de las {tracks.Count} pistas seleccionadas:\n{last}\n\n" +
-                              $"«Continuar» baja ahí sólo las {tracks.Count - already} que faltan.\n«Carpeta nueva» las baja todas otra vez.";
+                              $"{(failed == 1 ? "La que falta ya falló" : $"Las {failed} que faltan ya fallaron")} ahí {Lasting}.\n\n" +
+                              "«Reintentar» las vuelve a probar ahí.\n«Carpeta nueva» las baja todas otra vez.";
+                var choice = AskChoice?.Invoke("Continuar la descarga", message, MessageKind.Info, "Reintentar", "Carpeta nueva");
+                if (choice is null) return null;
+                if (choice == true) return (last, true);
+            }
+            else if (already > 0 || failed > 0)
+            {
+                var message = $"La carpeta de la última descarga ya tiene {already} de las {tracks.Count} pistas seleccionadas:\n{last}\n\n" +
+                              $"«Continuar» baja ahí sólo las {tracks.Count - already - failed} que faltan.";
+                if (failed > 0)
+                    message += $" Se salta{(failed == 1 ? " 1 que ya falló" : $"n {failed} que ya fallaron")} ahí {Lasting}: " +
+                               "saldrán en rojo, y «Reintentar», al final, las prueba también.";
+                message += "\n«Carpeta nueva» las baja todas otra vez.";
                 var choice = AskChoice?.Invoke("Continuar la descarga", message, MessageKind.Info, "Continuar", "Carpeta nueva");
                 if (choice is null) return null;
-                if (choice == true) return last;
+                if (choice == true) return (last, false);
             }
         }
-        return OutputFolders.CreateNext(_services.OutputRoot);
+        return (OutputFolders.CreateNext(_services.OutputRoot), false);
+    }
+
+    /// <summary>La sesión de YouTube guardada (cifrada) en claro, si la hay y vale; descargas y escuchas la usan siempre.</summary>
+    private string? SavedCookies() => _services.YouTubeSession.Load();
+
+    /// <summary>
+    /// Sin sesión de YouTube guardada (o ya no vale), y YouTube bloqueando: explica cómo exportar el cookies.txt
+    /// y deja elegirlo; lo importa (cifrado, borrando el original) y devuelve su contenido. null si no se
+    /// importa ninguno que valga.
+    /// </summary>
+    private string? ImportCookies()
+    {
+        var store = _services.YouTubeSession;
+        if (store.Load() is { } saved) return saved;
+
+        var intro = (store.Exists ? "La sesión de YouTube que tenías guardada ya no se puede usar.\n\n" : "") +
+                    "Con tu cuenta de YouTube iniciada, el «confirma que no eres un bot» casi siempre desaparece. " +
+                    "Brave, Chrome y Edge no dejan a yt-dlp leer su sesión directamente, así que hay que exportarla a un archivo:\n\n" +
+                    YouTubeCookies.HowToExport;
+        if (AskAction?.Invoke("Seguir con tu sesión de YouTube", intro, MessageKind.Info, "Importar archivo…") != true) return null;
+        return PickAndImportCookies();
+    }
+
+    /// <summary>Elige un cookies.txt y lo importa (cifrado, borrando el original); su contenido, o null si no se importa ninguno.</summary>
+    private string? PickAndImportCookies()
+    {
+        var store = _services.YouTubeSession;
+        while (true)
+        {
+            var path = PickCookiesFile?.Invoke();
+            if (path is null) return null;
+            var (error, notDeleted) = store.Import(path);
+            if (error is null)
+            {
+                if (notDeleted is not null) ShowMessage?.Invoke("Sesión de YouTube", $"Sesión guardada y cifrada, pero: {notDeleted}", MessageKind.Warning);
+                return store.Load();
+            }
+            if (AskAction?.Invoke("Archivo de cookies", error, MessageKind.Warning, "Elegir otro…") != true) return null;
+        }
     }
 
     /// <param name="cookiesFromBrowser">Sesión de navegador para yt-dlp (<see cref="BrowserSession.Argument"/>); null = sin sesión.</param>
-    private RipService CreateRipService(string token, string ytDlp, string ffmpeg, string? cookiesFromBrowser = null) =>
+    /// <param name="cookies">Sesión de YouTube en claro (<see cref="YtDlpOptions.Cookies"/>); null = sin ella.</param>
+    private RipService CreateRipService(string token, string ytDlp, string ffmpeg, string? cookiesFromBrowser = null, string? cookies = null) =>
         new(new DiscogsClient(_http, token),
             new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, _services.Settings.AudioQuality, _services.Paths.TempDirectory)
             {
                 CookiesFromBrowser = cookiesFromBrowser,
+                Cookies = cookies,
                 DenoPath = _services.Locator.FindDeno(),
             }),
             new CoverArtEmbedder(ffmpeg, _services.Paths.TempDirectory),
@@ -1196,8 +1279,11 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <param name="blocked">Se ha parado porque YouTube seguía bloqueando (<see cref="RipResult.Blocked"/>).</param>
+    /// <param name="withSession">La pasada ya iba con la sesión de YouTube del usuario (cookies.txt).</param>
+    /// <param name="skippedFailed">De <paramref name="failures"/>, las que no se han intentado porque ya fallaron antes en esa carpeta.</param>
     private static string BuildDownloadSummary(string folder, int downloaded, int alreadyThere, int sameFile, int recovered,
-        IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote, bool blocked = false)
+        IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote, bool blocked = false,
+        bool withSession = false, int skippedFailed = 0)
     {
         var summary = "";
         // Las que no se llegaron a intentar no se listan una a una: sólo se cuentan.
@@ -1207,11 +1293,22 @@ public sealed partial class MainViewModel : ObservableObject
             summary += $"YouTube ha rechazado {ThrottleGuard.Threshold} pistas seguidas («confirma que no eres un bot»), " +
                        $"ha seguido igual tras esperar {ThrottleGuard.DefaultPause.TotalMinutes:0} min, y se ha parado para no empeorarlo." +
                        (notTried > 0 ? $" {Plural(notTried, "pista se ha quedado sin intentar", "pistas se han quedado sin intentar")}." : "") +
-                       "\n\nEl bloqueo suele durar un rato: espera (mejor una hora o más) y pulsa «Reintentar», o más tarde " +
-                       "vuelve a «Descargar» y elige «Continuar», que baja sólo las que faltan.\n\n";
+                       (withSession
+                           ? "\n\nHa pasado incluso con tu sesión de YouTube. Puede que las cookies hayan caducado: expórtalas otra vez " +
+                             "e impórtalas en ⚙ → Sesión de YouTube. Si no, espera (mejor una hora o más) y pulsa «Reintentar», o más tarde " +
+                             "vuelve a «Descargar» y elige «Continuar», que baja sólo las que faltan.\n\n"
+                           : "\n\n«Seguir con mi sesión» lo reintenta ya con tu cuenta de YouTube (un archivo cookies.txt exportado " +
+                             "de tu navegador), que casi siempre se salta el bloqueo. Se guarda cifrada y desde entonces " +
+                             "escuchas y descargas van siempre con ella.\n\nSin sesión, el bloqueo suele durar un rato: " +
+                             "espera (mejor una hora o más) y pulsa «Reintentar sin sesión», o más tarde vuelve a «Descargar» y elige " +
+                             "«Continuar», que baja sólo las que faltan.\n\n");
         summary += $"{Plural(downloaded, "pista descargada", "pistas descargadas")} en\n{folder}";
         if (alreadyThere > 0)
             summary += $"\n\n{Plural(alreadyThere, "ya estaba de antes y no se ha vuelto a bajar", "ya estaban de antes y no se han vuelto a bajar")}.";
+        if (skippedFailed > 0)
+            summary += $"\n\n{Plural(skippedFailed, "no se ha intentado porque ya falló", "no se han intentado porque ya fallaron")} " +
+                       "en esta carpeta por algo que no cambia reintentando (no están en YouTube, el vídeo es demasiado largo o no está " +
+                       "disponible). Salen en rojo con su motivo; «Reintentar» las prueba también, o con doble clic se baja una de su URL.";
         if (sameFile > 0)
             summary += $"\n\n{Plural(sameFile, "es la misma pista en otra edición del disco", "son la misma pista en otra edición del disco")}: " +
                        "se ha bajado una sola vez.";
@@ -1224,7 +1321,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (logNote is not null)
             summary += $"\n\n{logNote}";
         if (failures.Count > 0)
-            summary += $"\n\n{Plural(failures.Count, "pista ha fallado", "pistas han fallado")}{(blocked ? "" : " tras reintentarlo")}:\n" +
+            summary += $"\n\n{Plural(failures.Count, "pista ha fallado", "pistas han fallado")}{(blocked || skippedFailed > 0 ? "" : " tras reintentarlo")}:\n" +
                        FormatFailures(failures.Select(f => ($"{f.Release} — {f.Track}", f.Error)).ToList());
         if (withoutCover.Count > 0)
         {
@@ -1320,6 +1417,7 @@ public sealed partial class MainViewModel : ObservableObject
         var cts = _previewCts = new CancellationTokenSource();
         Player.BeginLoading(track);
         bool StillCurrent() => !cts.IsCancellationRequested && Player.IsCurrent(track);
+        var withSession = false;
 
         try
         {
@@ -1331,12 +1429,16 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
 
-            // Una pista bajada de una URL manual con la sesión de un navegador se escucha con esa misma sesión.
+            // Una pista bajada de una URL manual con la sesión de un navegador se escucha con esa misma sesión;
+            // si no, con la sesión de YouTube guardada, si la hay.
             DownloadMarks.TryGetValue(track.Key, out var mark);
+            var cookies = SavedCookies();
+            withSession = mark?.CookiesFromBrowser is not null || cookies is not null;
             var previews = new TrackPreviewService(
                 new YtDlpDownloader(new YtDlpOptions(ytDlp, ffmpeg, TempDirectory: _services.Paths.TempDirectory)
                 {
                     CookiesFromBrowser = mark?.CookiesFromBrowser,
+                    Cookies = cookies,
                     DenoPath = _services.Locator.FindDeno(),
                 }),
                 Path.Combine(_services.Paths.TempDirectory, "previews"));
@@ -1363,14 +1465,39 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (!StillCurrent()) return;
             Player.Stop();
-            if (ex is YtDlpException && RipService.IsPassingError(ex.Message))
+            var blocked = RipService.IsPassingError(ex.Message);
+            if (ex is YtDlpException && (blocked || YtDlpDownloader.NeedsSignIn(ex.Message)))
             {
-                // YouTube frenando (429, "no eres un bot"): pasa solo, sobre todo si hay una descarga en marcha.
-                var why = IsBusy
-                    ? "YouTube está frenando las peticiones: la descarga en marcha ya le hace varias a la vez. Para escuchar, prueba en un rato o cuando termine. En la barra de la descarga verás si a ella también le afecta (pistas fallidas o pausa)."
-                    : "YouTube está frenando las peticiones. Suele pasarse solo: prueba otra vez en un rato.";
-                if (AskAction?.Invoke("No se pudo reproducir", $"{track.Track.Title}\n\n{why}\n\n({ex.Message})", MessageKind.Warning, "Reintentar") == true)
-                    _ = TogglePreviewAsync(track);
+                // YouTube frenando (429, "no eres un bot"), que pasa solo, sobre todo si hay una descarga en
+                // marcha; o un vídeo que pide iniciar sesión (edad…). Con la sesión del usuario suele salir.
+                var why = !blocked
+                    ? "Este vídeo pide iniciar sesión en YouTube (p. ej. por la edad)."
+                    : IsBusy
+                        ? "YouTube está frenando las peticiones: la descarga en marcha ya le hace varias a la vez. Para escuchar, prueba en un rato o cuando termine. En la barra de la descarga verás si a ella también le afecta (pistas fallidas o pausa)."
+                        : "YouTube está frenando las peticiones. Suele pasarse solo: prueba otra vez en un rato.";
+                var message = $"{track.Track.Title}\n\n{why}";
+                if (withSession && ex.Message.StartsWith(YouTubeCookies.RotatedMessage, StringComparison.Ordinal))
+                {
+                    // Las cookies importadas ya no valen: se ofrece importar otras y volver a probar.
+                    if (AskAction?.Invoke("No se pudo reproducir", $"{track.Track.Title}\n\n{YouTubeCookies.RotatedMessage}\n\n{YouTubeCookies.HowToExport}",
+                            MessageKind.Warning, "Importar otra vez…") == true && PickAndImportCookies() is not null)
+                        _ = TogglePreviewAsync(track);
+                    return;
+                }
+                if (withSession)
+                {
+                    message += "\n\nHa pasado incluso con tu sesión de YouTube. Si sigue, puede que las cookies hayan caducado: " +
+                               "expórtalas otra vez e impórtalas en ⚙ → Sesión de YouTube.";
+                    if (AskAction?.Invoke("No se pudo reproducir", $"{message}\n\n({ex.Message})", MessageKind.Warning, "Reintentar") == true)
+                        _ = TogglePreviewAsync(track);
+                    return;
+                }
+                message += "\n\n«Escuchar con mi sesión» lo prueba ya con tu cuenta de YouTube (un archivo cookies.txt exportado de tu " +
+                           "navegador). Se guarda cifrada y desde entonces escuchas y descargas van siempre con ella.";
+                var choice = AskChoice?.Invoke("No se pudo reproducir", $"{message}\n\n({ex.Message})", MessageKind.Warning,
+                    "Escuchar con mi sesión", "Reintentar sin sesión");
+                if (choice == true && ImportCookies() is null) return;
+                if (choice is not null) _ = TogglePreviewAsync(track);
                 return;
             }
             ShowMessage?.Invoke("No se pudo reproducir", $"{track.Track.Title}\n\n{ex.Message}", MessageKind.Error);

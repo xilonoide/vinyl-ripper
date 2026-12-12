@@ -62,16 +62,25 @@ public class YtDlpDownloaderTests
     }
 
     [Fact]
-    public void Live_streams_are_never_downloaded()
+    public void Live_streams_are_never_downloaded_and_searches_skip_videos_longer_than_15_minutes()
     {
         var downloader = new YtDlpDownloader(new YtDlpOptions("yt-dlp", null));
+        string Filter(List<string> args) => args[args.IndexOf("--match-filter") + 1];
+
+        // Un vídeo de Discogs o una URL pegada a mano: sólo fuera directos.
+        Assert.Equal(YtDlpDownloader.MatchFilter, Filter(downloader.BuildArguments("https://youtu.be/x", "out", "n").ToList()));
+        Assert.Equal(YtDlpDownloader.MatchFilter, Filter(downloader.BuildPreviewArguments("https://youtu.be/x", "out", "n").ToList()));
+
+        // En una búsqueda, además, nada de más de 15 min (y si no se sabe cuánto dura, vale).
         foreach (var args in new[]
                  {
-                     downloader.BuildArguments("https://youtu.be/x", "out", "n").ToList(),
                      downloader.BuildArguments("ytsearch1:Radio Mix", "out", "n").ToList(),
                      downloader.BuildPreviewArguments("ytsearch1:Radio Mix", "out", "n").ToList(),
                  })
-            Assert.Equal(YtDlpDownloader.MatchFilter, args[args.IndexOf("--match-filter") + 1]);
+        {
+            Assert.StartsWith(YtDlpDownloader.MatchFilter, Filter(args));
+            Assert.EndsWith("& duration <? 900", Filter(args));
+        }
     }
 
     [Fact]
