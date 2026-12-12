@@ -87,7 +87,43 @@ public sealed class TrackPreviewServiceTests : IDisposable
 
     /// <summary>Un yt-dlp que no existe: si el servicio intentara ejecutarlo, fallaría.</summary>
     private TrackPreviewService Service() =>
-        new(new YtDlpDownloader(new YtDlpOptions(Path.Combine(_dir, "no-existe", "yt-dlp.exe"), null)), _dir);
+        new(new YtDlpDownloader(new YtDlpOptions(Path.Combine(_dir, "no-existe", "yt-dlp.exe"), null)), _dir, NoWait);
+
+    private static readonly TimeSpan[] NoWait = [TimeSpan.Zero, TimeSpan.Zero];
+
+    /// <summary>Un yt-dlp que apunta cada llamada en calls.txt y falla siempre con <paramref name="error"/>.</summary>
+    private string FakeYtDlp(string error)
+    {
+        Directory.CreateDirectory(_dir);
+        var script = Path.Combine(_dir, "yt-dlp.cmd");
+        File.WriteAllText(script, $"@echo x>>\"%~dp0calls.txt\"\r\n@echo {error} 1>&2\r\n@exit /b 1\r\n");
+        return script;
+    }
+
+    private int Calls() => File.ReadAllLines(Path.Combine(_dir, "calls.txt")).Length;
+
+    [Fact]
+    public async Task YouTube_throttling_is_retried_with_the_same_source()
+    {
+        var ytDlp = FakeYtDlp("ERROR: [youtube] abc: Sign in to confirm you're not a bot.");
+        var service = new TrackPreviewService(new YtDlpDownloader(new YtDlpOptions(ytDlp, null)), _dir, NoWait);
+
+        var ex = await Assert.ThrowsAsync<YtDlpException>(() => service.GetFromSourceAsync(Track(), "https://youtu.be/abc"));
+
+        Assert.Contains("not a bot", ex.Message);
+        Assert.Equal(1 + NoWait.Length, Calls());
+    }
+
+    [Fact]
+    public async Task A_lasting_error_is_not_retried_with_the_same_source()
+    {
+        var ytDlp = FakeYtDlp("ERROR: [youtube] abc: Video unavailable");
+        var service = new TrackPreviewService(new YtDlpDownloader(new YtDlpOptions(ytDlp, null)), _dir, NoWait);
+
+        await Assert.ThrowsAsync<YtDlpException>(() => service.GetFromSourceAsync(Track(), "https://youtu.be/abc"));
+
+        Assert.Equal(1, Calls());
+    }
 
     [Fact]
     public void Preview_file_is_named_after_release_and_track_index()

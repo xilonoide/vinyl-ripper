@@ -412,8 +412,14 @@ public sealed class RipService
     /// con ellos otra fuente fallaría igual, así que se deja la pista para el reintento con la misma.
     /// El resto (vídeo no disponible, privado, borrado, búsqueda vacía…) no mejora insistiendo.
     /// </summary>
-    internal static bool IsPassingError(string message) =>
+    public static bool IsPassingError(string message) =>
         PassingErrorMarkers.Any(m => message.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>YouTube está bloqueando (429, 403, "confirma que no eres un bot"): ver <see cref="ThrottleGuard"/>.</summary>
+    public static bool IsThrottling(string message) =>
+        ThrottlingMarkers.Any(m => message.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    private static readonly string[] ThrottlingMarkers = ["HTTP Error 429", "HTTP Error 403", "not a bot"];
 
     private static readonly string[] PassingErrorMarkers =
     [

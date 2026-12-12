@@ -1341,6 +1341,16 @@ public sealed partial class MainViewModel : ObservableObject
         {
             if (!StillCurrent()) return;
             Player.Stop();
+            if (ex is YtDlpException && RipService.IsPassingError(ex.Message))
+            {
+                // YouTube frenando (429, "no eres un bot"): pasa solo, sobre todo si hay una descarga en marcha.
+                var why = IsBusy
+                    ? "YouTube está frenando las peticiones: la descarga en marcha ya le hace varias a la vez. Para escuchar, prueba en un rato o cuando termine. En la barra de la descarga verás si a ella también le afecta (pistas fallidas o pausa)."
+                    : "YouTube está frenando las peticiones. Suele pasarse solo: prueba otra vez en un rato.";
+                if (AskAction?.Invoke("No se pudo reproducir", $"{track.Track.Title}\n\n{why}\n\n({ex.Message})", MessageKind.Warning, "Reintentar") == true)
+                    _ = TogglePreviewAsync(track);
+                return;
+            }
             ShowMessage?.Invoke("No se pudo reproducir", $"{track.Track.Title}\n\n{ex.Message}", MessageKind.Error);
         }
         finally

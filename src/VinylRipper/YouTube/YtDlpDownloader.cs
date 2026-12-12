@@ -100,6 +100,8 @@ public sealed class YtDlpDownloader : IAudioDownloader
             psi.ArgumentList.Add(arg);
         // Sin las carpetas del PATH que son enlaces: Windows no deja a yt-dlp atravesarlas (WinError 448).
         psi.Environment["PATH"] = SearchPath.WithoutLinks(psi.Environment.TryGetValue("PATH", out var path) ? path : null);
+        // Sin consola, Python escribe con la página de códigos de Windows y no en UTF-8 ("you�re").
+        psi.Environment["PYTHONIOENCODING"] = "utf-8";
 
         using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         var log = new StringBuilder();
