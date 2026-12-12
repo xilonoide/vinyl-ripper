@@ -14,13 +14,17 @@ public enum RipPhase { Resolving, Downloading, Retrying, Done }
 /// <param name="CurrentRelease">Disco que se está preparando (fase <see cref="RipPhase.Resolving"/>).</param>
 /// <param name="ActiveTracks">Pistas que se están bajando ahora mismo (hasta <see cref="RipService.MaxParallelDownloads"/>).</param>
 /// <param name="ActiveFraction">Suma de lo que llevan las pistas en marcha, cada una de 0 a 1.</param>
+/// <param name="FailedTracks">De las terminadas en esta pasada, las que han fallado.</param>
+/// <param name="PausedUntil">YouTube está bloqueando y la pasada espera hasta entonces (<see cref="ThrottleGuard"/>).</param>
 public sealed record RipProgress(
     RipPhase Phase,
     int CompletedTracks,
     int TotalTracks,
     string CurrentRelease,
     IReadOnlyList<string> ActiveTracks,
-    double ActiveFraction)
+    double ActiveFraction,
+    int FailedTracks = 0,
+    DateTimeOffset? PausedUntil = null)
 {
     /// <summary>Porcentaje global 0..100.</summary>
     public double OverallPercent => TotalTracks > 0
@@ -85,9 +89,11 @@ public sealed record RipFallback(RipItem Item, string Source, IReadOnlyList<RipA
 /// <param name="AlreadyThere">Pistas que no se han bajado porque su MP3 ya estaba (descarga anterior que se cortó).</param>
 /// <param name="SameFile">Pistas de otra edición del mismo disco que irían al mismo MP3 que otra de la selección:
 /// se baja una sola vez.</param>
+/// <param name="Blocked">Se ha parado porque YouTube seguía bloqueando tras la pausa (<see cref="ThrottleGuard"/>):
+/// las pistas que no se llegaron a intentar están en <see cref="Failures"/>.</param>
 public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyList<RipFailure> Failures,
     IReadOnlyList<string> ReleasesWithoutCover, IReadOnlyList<RipFallback> Fallbacks, int RecoveredOnRetry = 0,
-    int AlreadyThere = 0, int SameFile = 0);
+    int AlreadyThere = 0, int SameFile = 0, bool Blocked = false);
 
 /// <summary>
 /// Orquesta el ripeo de un conjunto de pistas: por cada disco implicado obtiene sus vídeos de Discogs
@@ -98,6 +104,7 @@ public sealed record RipResult(string OutputFolder, int Downloaded, IReadOnlyLis
 /// <para>
 /// Las pistas que fallan no interrumpen nada: al terminar se reintentan una vez (un error de YouTube o de
 /// red suele ser pasajero) y las que sigan fallando se devuelven juntas en <see cref="RipResult.Failures"/>.
+/// Si YouTube bloquea muchas seguidas, la pasada se pone en pausa y, si sigue, se para (<see cref="ThrottleGuard"/>).
 /// </para>
 /// </summary>
 public sealed class RipService
@@ -108,6 +115,7 @@ public sealed class RipService
     private readonly ReleaseDetailsCache? _releases;
     private readonly TimeSpan _retryPause;
     private readonly TimeSpan _trackTimeout;
+    private readonly TimeSpan _throttlePause;
 
     /// <summary>
     /// Lo más que puede tardar en bajarse una pista, contando todas sus fuentes. Una canción normal tarda
@@ -118,8 +126,10 @@ public sealed class RipService
     /// <param name="releases">Si se indica, el detalle de los discos ya pedidos no se vuelve a pedir a la API.</param>
     /// <param name="retryPause">Espera antes de reintentar las pistas que fallaron (3 s si no se indica).</param>
     /// <param name="trackTimeout">Lo más que puede tardar una pista (<see cref="DefaultTrackTimeout"/> si no se indica).</param>
+    /// <param name="throttlePause">Pausa cuando YouTube bloquea muchas seguidas (<see cref="ThrottleGuard.DefaultPause"/> si no se indica).</param>
     public RipService(DiscogsClient discogs, IAudioDownloader downloader, CoverArtEmbedder? covers = null,
-        ReleaseDetailsCache? releases = null, TimeSpan? retryPause = null, TimeSpan? trackTimeout = null)
+        ReleaseDetailsCache? releases = null, TimeSpan? retryPause = null, TimeSpan? trackTimeout = null,
+        TimeSpan? throttlePause = null)
     {
         _discogs = discogs;
         _downloader = downloader;
@@ -127,6 +137,7 @@ public sealed class RipService
         _releases = releases;
         _retryPause = retryPause ?? TimeSpan.FromSeconds(3);
         _trackTimeout = trackTimeout ?? DefaultTrackTimeout;
+        _throttlePause = throttlePause ?? ThrottleGuard.DefaultPause;
     }
 
     /// <summary>
@@ -143,9 +154,10 @@ public sealed class RipService
         var first = await DownloadAsync(items, RipPhase.Downloading, progress, ct);
 
         // Las que se saltaron por tardar demasiado no se reintentan solas: volverían a tenerlo todo parado.
+        // Y si YouTube ha bloqueado la pasada, reintentar ahora sería lo mismo.
         var result = first;
         var toRetry = first.Failures.Where(f => !f.TimedOut).ToList();
-        if (toRetry.Count > 0)
+        if (toRetry.Count > 0 && !first.Blocked)
         {
             progress?.Report(new RipProgress(RipPhase.Retrying, 0, toRetry.Count, string.Empty, [], 0));
             await Task.Delay(_retryPause, ct);
@@ -153,12 +165,13 @@ public sealed class RipService
             var order = items.Select((item, index) => (item, index)).ToDictionary(x => x.item, x => x.index);
             var failures = first.Failures.Where(f => f.TimedOut).Concat(retry.Failures).OrderBy(f => order[f.Item]).ToList();
             result = new Pass(first.Downloaded + retry.Downloaded, failures,
-                first.WithoutCover.Union(retry.WithoutCover).ToList(), [.. first.Fallbacks, .. retry.Fallbacks]);
+                first.WithoutCover.Union(retry.WithoutCover).ToList(), [.. first.Fallbacks, .. retry.Fallbacks], retry.Blocked);
         }
 
         progress?.Report(new RipProgress(RipPhase.Done, items.Count, items.Count, string.Empty, [], 0));
         return new RipResult(outputFolder, result.Downloaded, result.Failures, result.WithoutCover, result.Fallbacks,
-            RecoveredOnRetry: first.Failures.Count - result.Failures.Count, AlreadyThere: skipped, SameFile: sameFile);
+            RecoveredOnRetry: first.Failures.Count - result.Failures.Count, AlreadyThere: skipped, SameFile: sameFile,
+            Blocked: result.Blocked);
     }
 
     /// <summary>
@@ -177,7 +190,7 @@ public sealed class RipService
         var pass = await DownloadAsync(failures.Select(f => f.Item).ToList(), RipPhase.Retrying, progress, ct);
         progress?.Report(new RipProgress(RipPhase.Done, failures.Count, failures.Count, string.Empty, [], 0));
         return new RipResult(outputFolder, pass.Downloaded, pass.Failures, pass.WithoutCover, pass.Fallbacks,
-            RecoveredOnRetry: pass.Downloaded);
+            RecoveredOnRetry: pass.Downloaded, Blocked: pass.Blocked);
     }
 
     /// <summary>
@@ -200,7 +213,7 @@ public sealed class RipService
     }
 
     private sealed record Pass(int Downloaded, IReadOnlyList<RipFailure> Failures, IReadOnlyList<string> WithoutCover,
-        IReadOnlyList<RipFallback> Fallbacks);
+        IReadOnlyList<RipFallback> Fallbacks, bool Blocked = false);
 
     /// <summary>Cómo ha ido una pista: de qué fuente salió (null si de ninguna) y qué falló por el camino.</summary>
     private sealed record Outcome(string? Source, IReadOnlyList<RipAttempt> Failed);
@@ -300,7 +313,8 @@ public sealed class RipService
     private async Task<Pass> DownloadAsync(IReadOnlyList<RipItem> items, RipPhase phase,
         IProgress<RipProgress>? progress, CancellationToken ct)
     {
-        var tracker = new PassTracker(phase, items.Count, progress);
+        var guard = new ThrottleGuard(_throttlePause);
+        var tracker = new PassTracker(phase, items.Count, progress, guard);
         var covers = items.GroupBy(i => i.ReleaseDirectory)
             .ToDictionary(g => g.Key, g => new ReleaseCover(this, g.First(), g.Count()));
         var failures = new List<RipFailure>();
@@ -312,12 +326,25 @@ public sealed class RipService
         var work = items.Select(async item =>
         {
             await slots.WaitAsync(ct);
+            var failed = false;
+            var started = false;
             try
             {
+                await guard.WaitAsync(tracker.Report, ct);
+                if (guard.Blocked)
+                {
+                    lock (gate) failures.Add(new RipFailure(item, [new RipAttempt(item.Source, NotTriedMessage)]));
+                    return;
+                }
+
+                started = true;
+                var epoch = guard.Started();
                 var outcome = await DownloadOneAsync(item, covers[item.ReleaseDirectory], tracker, ct);
+                failed = outcome.Source is null;
+                guard.Finished(epoch, throttled: failed && outcome.Failed is [.., var last] && IsThrottling(last.Error));
                 lock (gate)
                 {
-                    if (outcome.Source is null) failures.Add(new RipFailure(item, outcome.Failed));
+                    if (failed) failures.Add(new RipFailure(item, outcome.Failed));
                     else
                     {
                         downloaded++;
@@ -327,6 +354,7 @@ public sealed class RipService
             }
             finally
             {
+                if (started) tracker.Finished(item, failed);
                 slots.Release();
             }
         }).ToList();
@@ -337,8 +365,11 @@ public sealed class RipService
         var sortedFailures = failures.OrderBy(f => order[f.Item]).ToList();
         var sortedFallbacks = fallbacks.OrderBy(f => order[f.Item]).ToList();
         var withoutCover = covers.Values.Where(c => c.Missing).Select(c => c.ReleaseName).ToList();
-        return new Pass(downloaded, sortedFailures, withoutCover, sortedFallbacks);
+        return new Pass(downloaded, sortedFailures, withoutCover, sortedFallbacks, guard.Blocked);
     }
+
+    /// <summary>Error de las pistas que no se llegaron a intentar porque la pasada se paró (<see cref="RipResult.Blocked"/>).</summary>
+    public const string NotTriedMessage = "No se ha intentado: YouTube estaba bloqueando las descargas y se ha parado.";
 
     /// <summary>
     /// Baja una pista e incrusta la portada. Si la fuente falla por algo que reintentando no se arregla
@@ -399,7 +430,6 @@ public sealed class RipService
         }
         finally
         {
-            tracker.Finished(item);
             cover.TrackDone();
         }
     }
@@ -457,11 +487,12 @@ public sealed class RipService
     }
 
     /// <summary>Lleva la cuenta de una pasada (terminadas, en marcha y cuánto llevan) y la va informando.</summary>
-    private sealed class PassTracker(RipPhase phase, int total, IProgress<RipProgress>? progress)
+    private sealed class PassTracker(RipPhase phase, int total, IProgress<RipProgress>? progress, ThrottleGuard guard)
     {
         private readonly object _gate = new();
         private readonly List<(RipItem Item, double Fraction)> _active = [];
         private int _completed;
+        private int _failed;
 
         public void Started(RipItem item)
         {
@@ -479,24 +510,26 @@ public sealed class RipService
             Report();
         }
 
-        public void Finished(RipItem item)
+        public void Finished(RipItem item, bool failed)
         {
             lock (_gate)
             {
                 _active.RemoveAll(a => ReferenceEquals(a.Item, item));
                 _completed++;
+                if (failed) _failed++;
             }
             Report();
         }
 
-        private void Report()
+        public void Report()
         {
             if (progress is null) return;
             RipProgress snapshot;
             lock (_gate)
             {
                 snapshot = new RipProgress(phase, _completed, total, string.Empty,
-                    _active.Select(a => a.Item.Selection.Track.Title).ToList(), _active.Sum(a => a.Fraction));
+                    _active.Select(a => a.Item.Selection.Track.Title).ToList(), _active.Sum(a => a.Fraction),
+                    _failed, guard.PausedUntil);
             }
             progress.Report(snapshot);
         }

@@ -945,13 +945,14 @@ public sealed partial class MainViewModel : ObservableObject
                 if (result.Failures.Count > 0 || fallbacks.Count > 0 || logPath is not null)
                     logNote = WriteRipLog(new RipLogData(startedAt, clock.Elapsed, folder, downloaded, result.Failures, fallbacks), ref logPath);
 
-                var summary = BuildDownloadSummary(folder, downloaded, alreadyThere, sameFile, recovered, result.Failures, fallbacks.Count, withoutCover, logNote);
+                var summary = BuildDownloadSummary(folder, downloaded, alreadyThere, sameFile, recovered, result.Failures, fallbacks.Count, withoutCover, logNote, result.Blocked);
                 if (result.Failures.Count == 0)
                 {
                     ShowMessage?.Invoke("Descarga terminada", summary, MessageKind.Success);
                     break;
                 }
-                if (AskAction?.Invoke("Descarga terminada", summary, MessageKind.Warning, "Reintentar") != true) break;
+                var title = result.Blocked ? "Descarga parada: YouTube está bloqueando" : "Descarga terminada";
+                if (AskAction?.Invoke(title, summary, MessageKind.Warning, "Reintentar") != true) break;
 
                 clock.Start();
                 result = await rip.RetryAsync(result.Failures, folder, progress, cts.Token);
@@ -1138,10 +1139,20 @@ public sealed partial class MainViewModel : ObservableObject
         };
     }
 
-    /// <summary>"Descargando 12/956 · quedan ~48 min · Dogs · Sheep · Pigs".</summary>
+    /// <summary>
+    /// "Descargando 12/956 · 3 fallidas · quedan ~48 min · Dogs · Sheep · Pigs"; en pausa,
+    /// "YouTube está bloqueando · 12/956 · 8 fallidas · se reanuda en 1:45".
+    /// </summary>
     private static string DownloadStatus(string verb, RipProgress p, RipEta eta)
     {
-        var text = $"{verb} {p.CompletedTracks}/{p.TotalTracks}";
+        var failed = p.FailedTracks > 0 ? $" · {Plural(p.FailedTracks, "fallida", "fallidas")}" : "";
+        if (p.PausedUntil is { } until)
+        {
+            var left = until - DateTimeOffset.Now;
+            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+            return $"YouTube está bloqueando · {p.CompletedTracks}/{p.TotalTracks}{failed} · en pausa, se reanuda en {(int)left.TotalMinutes}:{left.Seconds:00}";
+        }
+        var text = $"{verb} {p.CompletedTracks}/{p.TotalTracks}{failed}";
         if (eta.Remaining(p.OverallPercent / 100) is { } remaining) text += " · " + RipEta.Format(remaining);
         if (p.ActiveTracks.Count > 0) text += " · " + string.Join(" · ", p.ActiveTracks);
         return text;
@@ -1184,10 +1195,21 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
+    /// <param name="blocked">Se ha parado porque YouTube seguía bloqueando (<see cref="RipResult.Blocked"/>).</param>
     private static string BuildDownloadSummary(string folder, int downloaded, int alreadyThere, int sameFile, int recovered,
-        IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote)
+        IReadOnlyList<RipFailure> failures, int fallbacks, IReadOnlyList<string> withoutCover, string? logNote, bool blocked = false)
     {
-        var summary = $"{Plural(downloaded, "pista descargada", "pistas descargadas")} en\n{folder}";
+        var summary = "";
+        // Las que no se llegaron a intentar no se listan una a una: sólo se cuentan.
+        var notTried = failures.Count(f => f.Error == RipService.NotTriedMessage);
+        failures = failures.Where(f => f.Error != RipService.NotTriedMessage).ToList();
+        if (blocked)
+            summary += $"YouTube ha rechazado {ThrottleGuard.Threshold} pistas seguidas («confirma que no eres un bot»), " +
+                       $"ha seguido igual tras esperar {ThrottleGuard.DefaultPause.TotalMinutes:0} min, y se ha parado para no empeorarlo." +
+                       (notTried > 0 ? $" {Plural(notTried, "pista se ha quedado sin intentar", "pistas se han quedado sin intentar")}." : "") +
+                       "\n\nEl bloqueo suele durar un rato: espera (mejor una hora o más) y pulsa «Reintentar», o más tarde " +
+                       "vuelve a «Descargar» y elige «Continuar», que baja sólo las que faltan.\n\n";
+        summary += $"{Plural(downloaded, "pista descargada", "pistas descargadas")} en\n{folder}";
         if (alreadyThere > 0)
             summary += $"\n\n{Plural(alreadyThere, "ya estaba de antes y no se ha vuelto a bajar", "ya estaban de antes y no se han vuelto a bajar")}.";
         if (sameFile > 0)
@@ -1202,7 +1224,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (logNote is not null)
             summary += $"\n\n{logNote}";
         if (failures.Count > 0)
-            summary += $"\n\n{Plural(failures.Count, "pista sigue fallando", "pistas siguen fallando")} tras reintentarlo:\n" +
+            summary += $"\n\n{Plural(failures.Count, "pista ha fallado", "pistas han fallado")}{(blocked ? "" : " tras reintentarlo")}:\n" +
                        FormatFailures(failures.Select(f => ($"{f.Release} — {f.Track}", f.Error)).ToList());
         if (withoutCover.Count > 0)
         {

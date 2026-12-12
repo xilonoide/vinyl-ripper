@@ -103,6 +103,8 @@ public sealed class RipServiceRetryTests : IDisposable
         public bool WriteSource { get; init; }
         /// <summary>Pistas cuya descarga no acaba nunca (un directo de YouTube): sólo para si se cancela.</summary>
         public HashSet<string> Hanging { get; } = [];
+        /// <summary>Las primeras N llamadas fallan como cuando YouTube bloquea ("no eres un bot").</summary>
+        public int ThrottledCalls { get; set; }
 
         public async Task<string> DownloadMp3Async(string urlOrSearch, string outputDirectory, string fileNameWithoutExtension,
             IProgress<YtDlpProgress>? progress = null, CancellationToken ct = default)
@@ -114,6 +116,13 @@ public sealed class RipServiceRetryTests : IDisposable
                 MaxConcurrent = Math.Max(MaxConcurrent, ++_running);
                 fail = FailuresLeft.TryGetValue(fileNameWithoutExtension, out var left) && left > 0;
                 if (fail) FailuresLeft[fileNameWithoutExtension] = left - 1;
+            }
+            bool throttled;
+            lock (_gate) throttled = ThrottledCalls-- > 0;
+            if (throttled)
+            {
+                lock (_gate) _running--;
+                throw new YtDlpException("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies-from-browser");
             }
             if (BrokenSources.TryGetValue(urlOrSearch, out var broken))
             {
@@ -169,7 +178,52 @@ public sealed class RipServiceRetryTests : IDisposable
         cache.Store(new ReleaseDetails(99, "Pink Floyd", "Animals", 1977, [],
             [new Video("https://www.youtube.com/watch?v=dogs", "Pink Floyd - Dogs", 1026)]));
         var discogs = new DiscogsClient(new HttpClient { BaseAddress = new Uri("http://127.0.0.1:9/") }, "tok");
-        return new RipService(discogs, downloader, covers: null, releases: cache, retryPause: TimeSpan.Zero, trackTimeout: trackTimeout);
+        return new RipService(discogs, downloader, covers: null, releases: cache, retryPause: TimeSpan.Zero, trackTimeout: trackTimeout,
+            throttlePause: TimeSpan.Zero);
+    }
+
+    private static IReadOnlyList<TrackSelection> ManyTracks(int count) =>
+        Tracks(Enumerable.Range(1, count).Select(i => ($"A{i}", $"Song {i}")).ToArray());
+
+    [Fact]
+    public async Task When_YouTube_keeps_blocking_it_stops_instead_of_trying_every_track()
+    {
+        var downloader = new FakeDownloader { ThrottledCalls = int.MaxValue };
+
+        var result = await Service(downloader).RipAsync(ManyTracks(40), _dir);
+
+        Assert.True(result.Blocked);
+        Assert.Equal(0, result.Downloaded);
+        // Una racha, la pausa y otra racha (más las que ya estaban en marcha), no las 40 ni su reintento.
+        Assert.InRange(downloader.Calls.Count, 2 * ThrottleGuard.Threshold, 2 * ThrottleGuard.Threshold + 2 * RipService.MaxParallelDownloads);
+        Assert.Equal(40, result.Failures.Count);
+        Assert.Equal(40 - downloader.Calls.Count, result.Failures.Count(f => f.Error == RipService.NotTriedMessage));
+    }
+
+    [Fact]
+    public async Task After_the_pause_it_carries_on_if_YouTube_lets_it()
+    {
+        var downloader = new FakeDownloader { ThrottledCalls = ThrottleGuard.Threshold };
+
+        var result = await Service(downloader).RipAsync(ManyTracks(20), _dir);
+
+        Assert.False(result.Blocked);
+        Assert.Equal(20, result.Downloaded);
+        Assert.Empty(result.Failures);
+    }
+
+    [Fact]
+    public async Task Progress_counts_the_tracks_that_failed()
+    {
+        var downloader = new FakeDownloader();
+        downloader.FailuresLeft["Pink Floyd - Pigs"] = 10;
+        var reports = new List<RipProgress>();
+
+        await Service(downloader).RipAsync(Tracks(("A1", "Pigs"), ("B1", "Sheep")), _dir,
+            new SyncProgress<RipProgress>(p => { lock (reports) reports.Add(p); }));
+
+        var downloading = reports.Where(p => p.Phase == RipPhase.Downloading).ToList();
+        Assert.Equal(1, downloading.Last(p => p.CompletedTracks == 2).FailedTracks);
     }
 
     [Fact]
